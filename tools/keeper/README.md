@@ -346,7 +346,7 @@ See `docs/KEEPER-ESCROW-CUSTODY.md` for peer layout and laws 8–10 (opaque byte
 | Offline share | Plaintext **only** in your escrow file |
 | Device share | Sealed to machine fingerprint |
 | YubiKey share (optional) | HMAC-SHA1 challenge-response (classical; never the only factor) |
-| Named secrets | Hybrid PQ: ML-KEM-768 + AES-GCM after root reconstruct |
+| Named secrets | Hybrid X-Wing (ML-KEM-768 + X25519) + AES-256-GCM after root reconstruct |
 
 Passphrase is never stored as plaintext. Public ISP IP is never a factor.
 
