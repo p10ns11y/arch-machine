@@ -353,6 +353,17 @@ Passphrase is never stored as plaintext. Public ISP IP is never a factor.
 
 ---
 
+## Named secrets: pqseal envelope and key custody
+
+New seals are `secrets/NAME.pqs` and `canary.pqs`: `PQS` + `0x01`, an X-Wing (ML-KEM-768 + X25519) encapsulation, then AES-256-GCM with the secret name as bound context.
+
+- **No key file.** The X-Wing key is derived from the vault root R (`HKDF-SHA256`, info `keeper/x-wing-seed/v1`) on every use. Anyone who can reconstruct R through any 2 of 3 factors, including the offline escrow, can open every secret. There is nothing extra to back up and nothing to lose.
+- **Migration.** Reads never change files. The first `put` reseals every legacy `.sealed.json` secret and the canary, and removes each old file only after its envelope opens back. Make a full copy of the vault directory before that first `put`: the previous keeper binary cannot read envelopes.
+- **Strict formats.** A `.pqs` file must start with the `PQS` magic and a `.sealed.json` file must not; anything else is refused.
+- **Legacy ML-KEM files** (`pq/decapsulation.seed.wrap.json`, `pq/encapsulation.key.json`) are needed only to open legacy blobs, such as old backups. Keep them until every backup has been resealed.
+
+---
+
 ## Stop conditions
 
 | Situation | Action |

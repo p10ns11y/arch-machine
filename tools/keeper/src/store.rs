@@ -73,9 +73,6 @@ impl Paths {
     pub fn pq_dk_wrap(&self) -> PathBuf {
         self.root.join("pq").join("decapsulation.seed.wrap.json")
     }
-    pub fn xwing_sk_wrap(&self) -> PathBuf {
-        self.root.join("pq").join("x-wing.seed.wrap.json")
-    }
     pub fn secret_envelope(&self, name: &str) -> PathBuf {
         self.root.join("secrets").join(format!("{name}.pqs"))
     }
@@ -211,24 +208,7 @@ pub fn read_pq_dk_wrap(root: &Path) -> Result<RootWrapped, StoreError> {
     read_json(&Paths::new(root).pq_dk_wrap())
 }
 
-pub fn write_xwing_sk_wrap(root: &Path, w: &RootWrapped) -> Result<(), StoreError> {
-    let data = serde_json::to_vec_pretty(w)?;
-    write_bytes_inner(&Paths::new(root).xwing_sk_wrap(), &data, false)
-}
-
-pub fn read_xwing_sk_wrap(root: &Path) -> Result<Option<RootWrapped>, StoreError> {
-    let p = Paths::new(root).xwing_sk_wrap();
-    if !p.exists() {
-        return Ok(None);
-    }
-    Ok(Some(read_json(&p)?))
-}
-
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), StoreError> {
-    write_bytes_inner(path, data, true)
-}
-
-fn write_bytes_inner(path: &Path, data: &[u8], replace: bool) -> Result<(), StoreError> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -251,16 +231,7 @@ fn write_bytes_inner(path: &Path, data: &[u8], replace: bool) -> Result<(), Stor
         let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
-        if replace {
-            fs::rename(&tmp, path)?;
-        } else {
-            match fs::hard_link(&tmp, path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-            fs::remove_file(&tmp)?;
-        }
+        fs::rename(&tmp, path)?;
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -277,23 +248,23 @@ pub fn write_secret_envelope(root: &Path, name: &str, envelope: &[u8]) -> Result
     write_bytes_atomic(&Paths::new(root).secret_envelope(name), envelope)
 }
 
-pub fn read_secret_bytes(root: &Path, name: &str) -> Result<Vec<u8>, StoreError> {
+pub fn read_secret_bytes(root: &Path, name: &str) -> Result<(Vec<u8>, bool), StoreError> {
     sanitize_name(name)?;
     let p = Paths::new(root);
     let envelope = p.secret_envelope(name);
     if envelope.exists() {
-        return Ok(fs::read(envelope)?);
+        return Ok((fs::read(envelope)?, true));
     }
-    Ok(fs::read(p.secret(name))?)
+    Ok((fs::read(p.secret(name))?, false))
 }
 
-pub fn read_canary_bytes(root: &Path) -> Result<Vec<u8>, StoreError> {
+pub fn read_canary_bytes(root: &Path) -> Result<(Vec<u8>, bool), StoreError> {
     let p = Paths::new(root);
     let envelope = p.canary_envelope();
     if envelope.exists() {
-        return Ok(fs::read(envelope)?);
+        return Ok((fs::read(envelope)?, true));
     }
-    Ok(fs::read(p.canary())?)
+    Ok((fs::read(p.canary())?, false))
 }
 
 pub fn write_secret(root: &Path, name: &str, s: &Sealed) -> Result<(), StoreError> {
@@ -351,18 +322,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atomic_write_replaces_and_create_once_keeps_first() {
+    fn atomic_write_replaces_and_leaves_no_temp_files() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("pq").join("blob");
         write_bytes_atomic(&p, b"one").unwrap();
         write_bytes_atomic(&p, b"two").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"two");
-        let q = dir.path().join("once");
-        write_bytes_inner(&q, b"first", false).unwrap();
-        write_bytes_inner(&q, b"second", false).unwrap();
-        assert_eq!(fs::read(&q).unwrap(), b"first");
         let leftovers: Vec<_> = fs::read_dir(dir.path().join("pq")).unwrap().flatten().collect();
-        assert_eq!(leftovers.len(), 1, "no temp files left behind");
+        assert_eq!(leftovers.len(), 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

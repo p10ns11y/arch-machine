@@ -20,7 +20,7 @@ sha2 = "=0.10.9"
 hkdf = "=0.12.4"
 hmac = "0.12"
 sha1 = "0.10"
-ml-kem = { version = "=0.3.2", features = ["getrandom"] }
+ml-kem = { version = "=0.3.4", features = ["getrandom"] }
 rand = "0.8"
 rpassword = "7"
 scrypt = "0.11"
