@@ -1,11 +1,13 @@
-//! Pure crypto: Shamir over AES GF(256), scrypt passphrase wrap,
-//! hybrid PQ seal (ML-KEM-768 + AES-256-GCM via HKDF-SHA256).
+//! Pure crypto: Shamir over AES GF(256), scrypt passphrase wrap, root wrap,
+//! and the legacy ML-KEM-768 reader. New seals go through `crate::pqseal`.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use hkdf::Hkdf;
-use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, Kem};
+#[cfg(test)]
+use ml_kem::kem::{Encapsulate, KeyExport, Kem};
+use ml_kem::kem::{Decapsulate, FromSeed};
 use ml_kem::{ml_kem_768, MlKem768, Seed};
 use rand::{Rng, RngCore};
 use scrypt::{scrypt, Params as ScryptParams};
@@ -21,6 +23,8 @@ pub const CANARY_PLAINTEXT: &str = "keeper-canary-v1";
 /// Format version for hybrid PQ sealed secrets (breaking vs classical v1).
 pub const CRYPTO_VERSION: u32 = 2;
 pub const HYBRID_ALGORITHM: &str = "ML-KEM-768 + AES-256-GCM via HKDF-SHA256 (hybrid PQ)";
+pub const PQSEAL_ALGORITHM: &str = "pqseal v1: X-Wing (ML-KEM-768 + X25519) + HKDF-SHA256 + AES-256-GCM";
+const ROOT_WRAP_AAD_VERSION: u32 = 3;
 const HKDF_SALT: &[u8] = b"keeper-mlkem768";
 const HKDF_INFO: &[u8] = b"keeper-v2-hybrid";
 
@@ -272,6 +276,7 @@ pub struct RootWrapped {
 }
 
 /// Generate ML-KEM-768 keypair; returns (decapsulation_seed 64B, encapsulation_key bytes).
+#[cfg(test)]
 pub fn generate_pq_keypair() -> (Vec<u8>, Vec<u8>) {
     let (dk, ek) = MlKem768::generate_keypair();
     let seed = dk.to_bytes();
@@ -287,7 +292,8 @@ fn aead_key_from_shared(ss: &[u8]) -> Result<[u8; 32], CryptoError> {
     Ok(okm)
 }
 
-/// Hybrid seal: encapsulate to ML-KEM-768 public key, AES-GCM payload.
+/// Legacy v2 seal, kept only to build fixtures in tests.
+#[cfg(test)]
 pub fn seal_hybrid(ek_bytes: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
     let ek_key = ml_kem::kem::Key::<ml_kem_768::EncapsulationKey>::try_from(ek_bytes)
         .map_err(|_| CryptoError::Msg("invalid ML-KEM encapsulation key bytes".into()))?;
@@ -347,8 +353,7 @@ pub fn open_hybrid(dk_seed: &[u8], sealed: &Sealed) -> Result<Vec<u8>, CryptoErr
         .map_err(|_| CryptoError::Aead)
 }
 
-/// Wrap bytes under classical root R (used only for PQ seed storage).
-pub fn seal_under_root(root: &[u8], plaintext: &[u8]) -> Result<RootWrapped, CryptoError> {
+pub fn seal_under_root(root: &[u8], plaintext: &[u8], purpose: &str) -> Result<RootWrapped, CryptoError> {
     if root.len() != ROOT_LEN {
         return Err(CryptoError::Msg("root must be 32 bytes".into()));
     }
@@ -357,20 +362,34 @@ pub fn seal_under_root(root: &[u8], plaintext: &[u8]) -> Result<RootWrapped, Cry
     let cipher = Aes256Gcm::new_from_slice(root).map_err(|_| CryptoError::Aead)?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: purpose.as_bytes(),
+            },
+        )
         .map_err(|_| CryptoError::Aead)?;
     Ok(RootWrapped {
-        v: CRYPTO_VERSION,
-        purpose: "ml-kem-768-dk-seed".into(),
+        v: ROOT_WRAP_AAD_VERSION,
+        purpose: purpose.into(),
         nonce: B64.encode(nonce_bytes),
         ct: B64.encode(ct),
     })
 }
 
-pub fn open_under_root(root: &[u8], wrapped: &RootWrapped) -> Result<Vec<u8>, CryptoError> {
+pub fn open_under_root(root: &[u8], wrapped: &RootWrapped, purpose: &str) -> Result<Vec<u8>, CryptoError> {
     if root.len() != ROOT_LEN {
         return Err(CryptoError::Msg("root must be 32 bytes".into()));
     }
+    if wrapped.purpose != purpose {
+        return Err(CryptoError::Aead);
+    }
+    let aad: &[u8] = if wrapped.v >= ROOT_WRAP_AAD_VERSION {
+        purpose.as_bytes()
+    } else {
+        b""
+    };
     let nonce_bytes = B64
         .decode(&wrapped.nonce)
         .map_err(|e| CryptoError::Msg(format!("nonce: {e}")))?;
@@ -383,18 +402,8 @@ pub fn open_under_root(root: &[u8], wrapped: &RootWrapped) -> Result<Vec<u8>, Cr
     let cipher = Aes256Gcm::new_from_slice(root).map_err(|_| CryptoError::Aead)?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     cipher
-        .decrypt(nonce, ct.as_ref())
+        .decrypt(nonce, Payload { msg: ct.as_ref(), aad })
         .map_err(|_| CryptoError::Aead)
-}
-
-/// Convenience: seal secret for vault after unlock (hybrid via stored ek).
-pub fn seal(ek_bytes: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
-    seal_hybrid(ek_bytes, plaintext)
-}
-
-/// Convenience: open secret with PQ seed recovered via root.
-pub fn open(dk_seed: &[u8], sealed: &Sealed) -> Result<Vec<u8>, CryptoError> {
-    open_hybrid(dk_seed, sealed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,8 +512,31 @@ mod tests {
     fn root_wrap_pq_seed() {
         let r = generate_root();
         let (seed, _) = generate_pq_keypair();
-        let w = seal_under_root(&r, &seed).unwrap();
-        let out = open_under_root(&r, &w).unwrap();
+        let w = seal_under_root(&r, &seed, "x-wing-seed-v1").unwrap();
+        assert_eq!(w.v, 3);
+        let out = open_under_root(&r, &w, "x-wing-seed-v1").unwrap();
         assert_eq!(out, seed);
+        assert!(open_under_root(&r, &w, "ml-kem-768-dk-seed").is_err());
+        let mut relabeled = w.clone();
+        relabeled.purpose = "ml-kem-768-dk-seed".into();
+        assert!(open_under_root(&r, &relabeled, "ml-kem-768-dk-seed").is_err());
+    }
+
+    #[test]
+    fn root_wrap_legacy_v2_opens() {
+        let r = generate_root();
+        let mut nonce = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ct = Aes256Gcm::new_from_slice(&r)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&nonce), b"legacy-seed".as_ref())
+            .unwrap();
+        let w = RootWrapped {
+            v: 2,
+            purpose: "ml-kem-768-dk-seed".into(),
+            nonce: B64.encode(nonce),
+            ct: B64.encode(ct),
+        };
+        assert_eq!(open_under_root(&r, &w, "ml-kem-768-dk-seed").unwrap(), b"legacy-seed");
     }
 }

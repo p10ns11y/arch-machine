@@ -14,22 +14,24 @@
 //! Confirmation never KDFs the root alone. Public ISP IP is never a factor.
 
 use crate::crypto::{
-    generate_pq_keypair, generate_root, open_hybrid, open_under_root, seal_hybrid, seal_under_root,
-    shamir_combine, shamir_split, unwrap_with_passphrase, wrap_with_passphrase, ShareJson,
-    CANARY_PLAINTEXT, HYBRID_ALGORITHM,
+    generate_root, open_hybrid, open_under_root, seal_under_root, shamir_combine, shamir_split,
+    unwrap_with_passphrase, wrap_with_passphrase, Sealed, ShareJson, CANARY_PLAINTEXT,
+    PQSEAL_ALGORITHM,
 };
+use crate::pqseal;
 use crate::factors::{
     machine_fingerprint, release_shares_from_confirmations, seal_share_for_device, Confirmation,
     FactorError,
 };
 // Yubi enroll uses seal_share_for_device + machine_fingerprint above.
 use crate::store::{
-    ensure_root, read_canary, read_device_blob, read_meta, read_passphrase_wrap, read_pq_dk_wrap,
-    read_pq_ek, read_secret, read_yubi_blob, write_canary, write_device_blob,
-    write_escrow_with_pending_mirror,
-    write_meta, write_passphrase_wrap, write_pq_dk_wrap, write_pq_ek, write_secret, write_yubi_blob,
-    yubi_blob_exists, Meta, StoreError, default_escrow_pending_path,
+    ensure_root, read_canary_bytes, read_device_blob, read_meta, read_passphrase_wrap,
+    read_pq_dk_wrap, read_secret_bytes, read_xwing_sk_wrap, read_yubi_blob, write_bytes_atomic,
+    write_device_blob, write_escrow_with_pending_mirror, write_meta, write_passphrase_wrap,
+    write_secret_envelope, write_xwing_sk_wrap, write_yubi_blob, yubi_blob_exists, Meta, Paths,
+    StoreError, default_escrow_pending_path,
 };
+use zeroize::Zeroizing;
 use crate::yubi::{open_yubi_share_with_backend, seal_share_for_yubi, YubiChallenge, YubiError};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::Serialize;
@@ -128,15 +130,136 @@ fn now_secs() -> String {
         .unwrap_or_else(|_| "0".into())
 }
 
-fn pq_seed_from_root(root_path: &Path, r: &[u8]) -> Result<Vec<u8>, CeremonyError> {
-    let wrap = read_pq_dk_wrap(root_path)?;
-    Ok(open_under_root(r, &wrap)?)
+const LEGACY_SEED_PURPOSE: &str = "ml-kem-768-dk-seed";
+const XWING_SEED_PURPOSE: &str = "x-wing-seed-v1";
+const CANARY_AAD: &[u8] = b"keeper/canary/v1";
+
+fn secret_aad(name: &str) -> Vec<u8> {
+    [b"keeper/secret/v1:".as_slice(), name.as_bytes()].concat()
 }
 
-fn ek_bytes(root_path: &Path) -> Result<Vec<u8>, CeremonyError> {
-    let ek = read_pq_ek(root_path)?;
-    B64.decode(&ek.encapsulation_key)
-        .map_err(|e| CeremonyError::Msg(format!("ek b64: {e}")))
+fn legacy_seed_from_root(root_path: &Path, r: &[u8]) -> Result<Zeroizing<Vec<u8>>, CeremonyError> {
+    let wrap = read_pq_dk_wrap(root_path)?;
+    Ok(Zeroizing::new(open_under_root(r, &wrap, LEGACY_SEED_PURPOSE)?))
+}
+
+fn xwing_key(root_path: &Path, r: &[u8]) -> Result<Option<pqseal::SecretKey>, CeremonyError> {
+    let Some(wrap) = read_xwing_sk_wrap(root_path)? else {
+        return Ok(None);
+    };
+    let seed = Zeroizing::new(open_under_root(r, &wrap, XWING_SEED_PURPOSE)?);
+    pqseal::SecretKey::from_bytes(&seed)
+        .map(Some)
+        .map_err(|_| CeremonyError::Msg("x-wing seed: bad length".into()))
+}
+
+fn ensure_xwing_key(root_path: &Path, r: &[u8]) -> Result<pqseal::SecretKey, CeremonyError> {
+    if let Some(sk) = xwing_key(root_path, r)? {
+        return Ok(sk);
+    }
+    let (sk, _pk) = pqseal::keygen();
+    write_xwing_sk_wrap(root_path, &seal_under_root(r, sk.as_bytes(), XWING_SEED_PURPOSE)?)?;
+    xwing_key(root_path, r)?.ok_or_else(|| CeremonyError::Msg("x-wing key: write failed".into()))
+}
+
+fn open_blob(
+    root_path: &Path,
+    r: &[u8],
+    bytes: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CeremonyError> {
+    if pqseal::detect(bytes).is_some() {
+        let sk = xwing_key(root_path, r)?
+            .ok_or_else(|| CeremonyError::Msg("sealed envelope present but no x-wing key".into()))?;
+        return pqseal::open(&sk, bytes, aad)
+            .map(Zeroizing::new)
+            .map_err(|_| CeremonyError::Crypto(crate::crypto::CryptoError::Aead));
+    }
+    let sealed: Sealed = serde_json::from_slice(bytes).map_err(StoreError::from)?;
+    let seed = legacy_seed_from_root(root_path, r)?;
+    Ok(Zeroizing::new(open_hybrid(&seed, &sealed)?))
+}
+
+fn seal_blob(sk: &pqseal::SecretKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CeremonyError> {
+    let envelope = pqseal::seal(&sk.public_key(), plaintext, aad)
+        .map_err(|_| CeremonyError::Msg("pqseal: seal failed".into()))?;
+    let back = Zeroizing::new(
+        pqseal::open(sk, &envelope, aad)
+            .map_err(|_| CeremonyError::Msg("pqseal: read-back failed".into()))?,
+    );
+    if back.as_slice() != plaintext {
+        return Err(CeremonyError::Msg("pqseal: read-back mismatch".into()));
+    }
+    Ok(envelope)
+}
+
+fn legacy_secret_names(root: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(root.join("secrets")) else {
+        return vec![];
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            n.strip_suffix(".sealed.json").map(|s| s.to_string())
+        })
+        .filter(|n| !Paths::new(root).secret_envelope(n).exists())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Legacy files are removed only after their envelope opens back; failures stay in place.
+fn reseal_legacy(root: &Path, r: &[u8], sk: &pqseal::SecretKey) -> Result<usize, CeremonyError> {
+    let paths = Paths::new(root);
+    let mut remaining = 0usize;
+    for name in legacy_secret_names(root) {
+        let moved = (|| -> Result<(), CeremonyError> {
+            let legacy = std::fs::read(paths.secret(&name)).map_err(StoreError::from)?;
+            let aad = secret_aad(&name);
+            let plain = open_blob(root, r, &legacy, &aad)?;
+            write_secret_envelope(root, &name, &seal_blob(sk, &plain, &aad)?)?;
+            let back = open_blob(root, r, &read_secret_bytes(root, &name)?, &aad)?;
+            if back.as_slice() != plain.as_slice() {
+                return Err(CeremonyError::Msg("reseal: verify mismatch".into()));
+            }
+            std::fs::remove_file(paths.secret(&name)).map_err(StoreError::from)?;
+            Ok(())
+        })();
+        if moved.is_err() {
+            remaining += 1;
+        }
+    }
+    if paths.canary().exists() && !paths.canary_envelope().exists() {
+        let moved = (|| -> Result<(), CeremonyError> {
+            let plain = open_blob(root, r, &std::fs::read(paths.canary()).map_err(StoreError::from)?, CANARY_AAD)?;
+            write_bytes_atomic(&paths.canary_envelope(), &seal_blob(sk, &plain, CANARY_AAD)?)?;
+            let back = open_blob(root, r, &read_canary_bytes(root)?, CANARY_AAD)?;
+            if back.as_slice() != plain.as_slice() {
+                return Err(CeremonyError::Msg("reseal: canary verify mismatch".into()));
+            }
+            std::fs::remove_file(paths.canary()).map_err(StoreError::from)?;
+            Ok(())
+        })();
+        if moved.is_err() {
+            remaining += 1;
+        }
+    }
+    Ok(remaining)
+}
+
+fn migrate_on_write(root: &Path, r: &[u8]) -> Result<pqseal::SecretKey, CeremonyError> {
+    let sk = ensure_xwing_key(root, r)?;
+    let remaining = reseal_legacy(root, r, &sk)?;
+    if remaining == 0 {
+        if let Some(mut meta) = read_meta(root)? {
+            if meta.seal_algorithm != PQSEAL_ALGORITHM {
+                meta.seal_algorithm = PQSEAL_ALGORITHM.into();
+                write_meta(root, &meta)?;
+            }
+        }
+    }
+    Ok(sk)
 }
 
 /// Init simple vault: k=2 n=3 (passphrase, offline, device). No knowledge factor.
@@ -185,12 +308,9 @@ pub fn init_vault_with_fingerprint(
     let dev_blob = seal_share_for_device(device_share, fp)?;
     write_device_blob(root, &dev_blob)?;
 
-    let (pq_seed, pq_ek) = generate_pq_keypair();
-    write_pq_ek(root, &B64.encode(&pq_ek), HYBRID_ALGORITHM)?;
-    write_pq_dk_wrap(root, &seal_under_root(&r, &pq_seed)?)?;
-
-    let canary = seal_hybrid(&pq_ek, CANARY_PLAINTEXT.as_bytes())?;
-    write_canary(root, &canary)?;
+    let sk = ensure_xwing_key(root, &r)?;
+    let canary = seal_blob(&sk, CANARY_PLAINTEXT.as_bytes(), CANARY_AAD)?;
+    write_bytes_atomic(&Paths::new(root).canary_envelope(), &canary)?;
 
     let meta = Meta {
         version: META_VERSION,
@@ -199,7 +319,7 @@ pub fn init_vault_with_fingerprint(
         drill_proven: false,
         created_at: now_secs(),
         kdf: "scrypt".into(),
-        seal_algorithm: HYBRID_ALGORITHM.into(),
+        seal_algorithm: PQSEAL_ALGORITHM.into(),
         factors: vec![
             "passphrase".into(),
             "offline".into(),
@@ -213,7 +333,7 @@ pub fn init_vault_with_fingerprint(
         k,
         n,
         drill_proven: false,
-        seal_algorithm: HYBRID_ALGORITHM.into(),
+        seal_algorithm: PQSEAL_ALGORITHM.into(),
         factors: vec!["passphrase", "offline", "device"],
         model: "any-2-of-3",
     })
@@ -411,7 +531,7 @@ pub fn vault_has_named_secrets(root: &Path) -> bool {
         e.path()
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.ends_with(".sealed.json"))
+            .map(|n| n.ends_with(".sealed.json") || n.ends_with(".pqs"))
             .unwrap_or(false)
     })
 }
@@ -489,17 +609,20 @@ pub fn unlock_passphrase_and_escrow(
 }
 
 fn open_named(root: &Path, r: &[u8], name: &str) -> Result<String, CeremonyError> {
-    let seed = pq_seed_from_root(root, r)?;
-    let sealed = read_secret(root, name)?;
-    let plain = open_hybrid(&seed, &sealed)?;
-    Ok(String::from_utf8(plain).map_err(|e| CeremonyError::Msg(e.to_string()))?)
+    let bytes = read_secret_bytes(root, name)?;
+    let plain = open_blob(root, r, &bytes, &secret_aad(name))?;
+    String::from_utf8(plain.to_vec()).map_err(|_| CeremonyError::Msg("secret is not utf-8".into()))
 }
 
 fn seal_named(root: &Path, r: &[u8], name: &str, value: &str) -> Result<(), CeremonyError> {
-    let _seed = pq_seed_from_root(root, r)?;
-    let ek = ek_bytes(root)?;
-    let sealed = seal_hybrid(&ek, value.as_bytes())?;
-    write_secret(root, name, &sealed)?;
+    crate::store::sanitize_name(name)?;
+    let sk = migrate_on_write(root, r)?;
+    let envelope = seal_blob(&sk, value.as_bytes(), &secret_aad(name))?;
+    write_secret_envelope(root, name, &envelope)?;
+    let legacy = Paths::new(root).secret(name);
+    if legacy.exists() {
+        std::fs::remove_file(legacy).map_err(StoreError::from)?;
+    }
     Ok(())
 }
 
@@ -524,10 +647,14 @@ pub fn list_secret_names(root: &Path) -> Result<Vec<String>, CeremonyError> {
         .flatten()
         .filter_map(|e| {
             let n = e.file_name().into_string().ok()?;
-            n.strip_suffix(".sealed.json").map(|s| s.to_string())
+            n.strip_suffix(".sealed.json")
+                .or_else(|| n.strip_suffix(".pqs"))
+                .filter(|s| !s.starts_with('.'))
+                .map(|s| s.to_string())
         })
         .collect();
     names.sort();
+    names.dedup();
     Ok(names)
 }
 
@@ -733,10 +860,8 @@ pub fn recover_without_passphrase(
 ) -> Result<DrillResult, CeremonyError> {
     let mut meta = read_meta(root)?.ok_or_else(|| CeremonyError::Msg("drill: no vault".into()))?;
     let r = unlock_with_escrow(root, escrow_path)?;
-    let seed = pq_seed_from_root(root, &r)?;
-    let canary = read_canary(root)?;
-    let plain = open_hybrid(&seed, &canary)?;
-    if plain != CANARY_PLAINTEXT.as_bytes() {
+    let plain = open_blob(root, &r, &read_canary_bytes(root)?, CANARY_AAD)?;
+    if plain.as_slice() != CANARY_PLAINTEXT.as_bytes() {
         return Err(CeremonyError::Msg("drill: canary mismatch".into()));
     }
     meta.drill_proven = true;
@@ -1150,10 +1275,7 @@ mod tests {
         // Store secret by reconstructing with A and sealing under PQ
         {
             let r = unlock_daily_with_fingerprint(&root, pass, Some(&fp_a)).unwrap();
-            let ek = ek_bytes(&root).unwrap();
-            let sealed = seal_hybrid(&ek, b"mfa-after-rebind").unwrap();
-            write_secret(&root, "demo", &sealed).unwrap();
-            let _ = r;
+            seal_named(&root, &r, "rebind-secret", "mfa-after-rebind").unwrap();
         }
 
         // Old binding works
@@ -1169,7 +1291,7 @@ mod tests {
         // New device binding + passphrase works
         let r = unlock_daily_with_fingerprint(&root, pass, Some(&fp_b)).unwrap();
         assert_eq!(
-            open_named(&root, &r, "demo").unwrap(),
+            open_named(&root, &r, "rebind-secret").unwrap(),
             "mfa-after-rebind"
         );
 
@@ -1209,9 +1331,178 @@ mod tests {
         // Drill with escrow still needs live fp for unlock_with_escrow — use reconstruct path
         // Mark drill via meta after canary open with P+O (independent of device)
         let r3 = unlock_passphrase_and_escrow(&root, pass, &escrow).unwrap();
-        let seed = pq_seed_from_root(&root, &r3).unwrap();
-        let canary = read_canary(&root).unwrap();
-        let plain = open_hybrid(&seed, &canary).unwrap();
-        assert_eq!(plain, CANARY_PLAINTEXT.as_bytes());
+        let plain = open_blob(&root, &r3, &read_canary_bytes(&root).unwrap(), CANARY_AAD).unwrap();
+        assert_eq!(plain.as_slice(), CANARY_PLAINTEXT.as_bytes());
+    }
+
+    const LEGACY_PASS: &str = "legacy-fixture-passphrase";
+
+    fn legacy_vault_copy() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-vault-v2");
+        let dir = tempdir().unwrap();
+        copy_tree(&src, dir.path());
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("escrow.json");
+        (dir, root, escrow)
+    }
+
+    fn copy_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap().flatten() {
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), &to).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn new_vault_writes_pqseal_only() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("off.json");
+        let pass = "pqseal-new-vault-pass";
+        let init = init_vault_with_fingerprint(&root, pass, &escrow, Some(b"fp-new")).unwrap();
+        assert_eq!(init.seal_algorithm, PQSEAL_ALGORITHM);
+        let paths = Paths::new(&root);
+        assert!(paths.canary_envelope().exists() && !paths.canary().exists());
+        assert!(!paths.pq_dk_wrap().exists() && !paths.pq_ek().exists());
+        let r = unlock_passphrase_and_escrow(&root, pass, &escrow).unwrap();
+        seal_named(&root, &r, "api.key", "v1").unwrap();
+        let bytes = std::fs::read(paths.secret_envelope("api.key")).unwrap();
+        assert_eq!(pqseal::detect(&bytes), Some(pqseal::VERSION));
+        assert!(!paths.secret("api.key").exists());
+        assert_eq!(open_named(&root, &r, "api.key").unwrap(), "v1");
+        assert_eq!(list_secret_names(&root).unwrap(), vec!["api.key".to_string()]);
+        assert!(vault_has_named_secrets(&root));
+    }
+
+    #[test]
+    fn aad_binds_secret_name() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("off.json");
+        let pass = "pqseal-aad-pass";
+        init_vault_with_fingerprint(&root, pass, &escrow, Some(b"fp-aad")).unwrap();
+        let r = unlock_passphrase_and_escrow(&root, pass, &escrow).unwrap();
+        seal_named(&root, &r, "a", "value-a").unwrap();
+        seal_named(&root, &r, "b", "value-b").unwrap();
+        let paths = Paths::new(&root);
+        std::fs::copy(paths.secret_envelope("a"), paths.secret_envelope("b")).unwrap();
+        assert!(open_named(&root, &r, "b").is_err(), "swapped blob must not open under another name");
+        assert_eq!(open_named(&root, &r, "a").unwrap(), "value-a");
+        let canary = std::fs::read(paths.canary_envelope()).unwrap();
+        std::fs::write(paths.secret_envelope("b"), &canary).unwrap();
+        assert!(open_named(&root, &r, "b").is_err(), "canary must not open as a named secret");
+    }
+
+    #[test]
+    fn tampered_envelope_and_wrong_root_fail() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("off.json");
+        let pass = "pqseal-tamper-pass";
+        init_vault_with_fingerprint(&root, pass, &escrow, Some(b"fp-t")).unwrap();
+        let r = unlock_passphrase_and_escrow(&root, pass, &escrow).unwrap();
+        seal_named(&root, &r, "t", "tamper-me").unwrap();
+        let p = Paths::new(&root).secret_envelope("t");
+        let good = std::fs::read(&p).unwrap();
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        std::fs::write(&p, &bad).unwrap();
+        assert!(open_named(&root, &r, "t").is_err());
+        std::fs::write(&p, &good).unwrap();
+        let wrong_r = generate_root();
+        assert!(open_named(&root, &wrong_r, "t").is_err());
+        assert_eq!(open_named(&root, &r, "t").unwrap(), "tamper-me");
+    }
+
+    #[test]
+    fn legacy_fixture_opens_with_old_path() {
+        let (_dir, root, escrow) = legacy_vault_copy();
+        let r = unlock_passphrase_and_escrow(&root, LEGACY_PASS, &escrow).unwrap();
+        assert_eq!(open_named(&root, &r, "alpha").unwrap(), "legacy-value-alpha");
+        assert_eq!(open_named(&root, &r, "beta.token").unwrap(), "legacy-value-beta");
+        let canary = open_blob(&root, &r, &read_canary_bytes(&root).unwrap(), CANARY_AAD).unwrap();
+        assert_eq!(canary.as_slice(), CANARY_PLAINTEXT.as_bytes());
+        assert!(xwing_key(&root, &r).unwrap().is_none(), "reads must not create keys");
+        assert!(!Paths::new(&root).secret_envelope("alpha").exists(), "reads must not migrate");
+    }
+
+    #[test]
+    fn legacy_reseals_on_next_write_then_opens_with_new_path() {
+        let (_dir, root, escrow) = legacy_vault_copy();
+        let paths = Paths::new(&root);
+        let r = unlock_passphrase_and_escrow(&root, LEGACY_PASS, &escrow).unwrap();
+        let legacy_alpha = std::fs::read(paths.secret("alpha")).unwrap();
+
+        seal_named(&root, &r, "gamma", "fresh-value").unwrap();
+
+        assert!(xwing_key(&root, &r).unwrap().is_some());
+        for name in ["alpha", "beta.token", "gamma"] {
+            assert!(!paths.secret(name).exists(), "{name} legacy file should be gone");
+            let bytes = std::fs::read(paths.secret_envelope(name)).unwrap();
+            assert_eq!(pqseal::detect(&bytes), Some(pqseal::VERSION), "{name}");
+        }
+        assert!(paths.canary_envelope().exists() && !paths.canary().exists());
+        assert!(paths.pq_dk_wrap().exists(), "legacy ML-KEM key kept to open old backups");
+        assert_eq!(read_meta(&root).unwrap().unwrap().seal_algorithm, PQSEAL_ALGORITHM);
+
+        assert_eq!(open_named(&root, &r, "alpha").unwrap(), "legacy-value-alpha");
+        assert_eq!(open_named(&root, &r, "beta.token").unwrap(), "legacy-value-beta");
+        assert_eq!(open_named(&root, &r, "gamma").unwrap(), "fresh-value");
+        assert_eq!(
+            list_secret_names(&root).unwrap(),
+            vec!["alpha".to_string(), "beta.token".to_string(), "gamma".to_string()]
+        );
+
+        let envelope = std::fs::read(paths.secret_envelope("alpha")).unwrap();
+        assert!(serde_json::from_slice::<Sealed>(&envelope).is_err(), "v1 envelope never parses as legacy");
+
+        std::fs::write(paths.secret("alpha"), &legacy_alpha).unwrap();
+        assert_eq!(open_named(&root, &r, "alpha").unwrap(), "legacy-value-alpha", "envelope wins over a stale legacy copy");
+        std::fs::remove_file(paths.secret_envelope("alpha")).unwrap();
+        assert_eq!(open_named(&root, &r, "alpha").unwrap(), "legacy-value-alpha", "restored legacy backup still opens");
+        seal_named(&root, &r, "delta", "another").unwrap();
+        assert!(!paths.secret("alpha").exists() && paths.secret_envelope("alpha").exists());
+
+        let dr = recover_with_confirmations(
+            &root,
+            &[
+                Confirmation::Passphrase(LEGACY_PASS.into()),
+                Confirmation::OfflineFile { path: escrow.clone() },
+            ],
+            None,
+        )
+        .unwrap();
+        let canary = open_blob(&root, &dr, &read_canary_bytes(&root).unwrap(), CANARY_AAD).unwrap();
+        assert_eq!(canary.as_slice(), CANARY_PLAINTEXT.as_bytes());
+    }
+
+    #[test]
+    fn reseal_keeps_unreadable_legacy_blob() {
+        let (_dir, root, escrow) = legacy_vault_copy();
+        let paths = Paths::new(&root);
+        std::fs::write(paths.secret("broken"), br#"{"v":2,"algorithm":"x","kemCt":"","nonce":"","ct":""}"#).unwrap();
+        let r = unlock_passphrase_and_escrow(&root, LEGACY_PASS, &escrow).unwrap();
+        seal_named(&root, &r, "gamma", "fresh-value").unwrap();
+        assert!(paths.secret("broken").exists(), "a blob that cannot be resealed is never dropped");
+        assert!(!paths.secret_envelope("broken").exists());
+        assert_ne!(read_meta(&root).unwrap().unwrap().seal_algorithm, PQSEAL_ALGORITHM);
+        assert_eq!(open_named(&root, &r, "alpha").unwrap(), "legacy-value-alpha");
+    }
+
+    #[test]
+    fn rebind_keeps_xwing_key_reachable() {
+        let (_dir, root, escrow) = legacy_vault_copy();
+        let r = unlock_passphrase_and_escrow(&root, LEGACY_PASS, &escrow).unwrap();
+        seal_named(&root, &r, "gamma", "fresh-value").unwrap();
+        rebind_device(&root, LEGACY_PASS, &escrow, Some(b"fp-after-rebind"), None).unwrap();
+        let r2 = unlock_daily_with_fingerprint(&root, LEGACY_PASS, Some(b"fp-after-rebind")).unwrap();
+        assert_eq!(open_named(&root, &r2, "alpha").unwrap(), "legacy-value-alpha");
+        assert_eq!(open_named(&root, &r2, "gamma").unwrap(), "fresh-value");
     }
 }
