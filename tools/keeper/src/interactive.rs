@@ -12,7 +12,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Source of interactive lines and secrets (injectable for tests).
-pub trait SecretIo {
+pub(crate) trait SecretIo {
     fn print_line(&mut self, line: &str) -> Result<(), String>;
     fn read_line(&mut self, prompt: &str) -> Result<String, String>;
     /// Non-echo secret (passphrase / secret value). Implementations must not log the value.
@@ -20,13 +20,13 @@ pub trait SecretIo {
 }
 
 /// Real TTY: visible prompts + rpassword for secrets.
-pub struct TtyIo {
+pub(crate) struct TtyIo {
     stdout: io::Stdout,
     stdin: io::Stdin,
 }
 
 impl TtyIo {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stdout: io::stdout(),
             stdin: io::stdin(),
@@ -63,7 +63,7 @@ impl SecretIo for TtyIo {
 }
 
 /// Scripted I/O for tests: secrets and lines come from queues (never argv).
-pub struct ScriptedIo {
+pub(crate) struct ScriptedIo {
     pub lines: Vec<String>,
     pub secrets: Vec<String>,
     pub output: Vec<String>,
@@ -72,7 +72,7 @@ pub struct ScriptedIo {
 }
 
 impl ScriptedIo {
-    pub fn new(lines: Vec<String>, secrets: Vec<String>) -> Self {
+    pub(crate) fn new(lines: Vec<String>, secrets: Vec<String>) -> Self {
         Self {
             lines,
             secrets,
@@ -115,7 +115,7 @@ impl SecretIo for ScriptedIo {
 }
 
 /// True if escrow path sits under the operator home (recovery theater).
-pub fn escrow_under_home(escrow: &Path) -> bool {
+pub(crate) fn escrow_under_home(escrow: &Path) -> bool {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home {
         Some(h) => escrow.starts_with(&h),
@@ -125,7 +125,7 @@ pub fn escrow_under_home(escrow: &Path) -> bool {
 
 /// Result of a completed onboard wizard (before optional menu loop).
 #[derive(Debug, Clone)]
-pub struct OnboardResult {
+pub(crate) struct OnboardResult {
     pub root: PathBuf,
     pub escrow: PathBuf,
     pub secret_name: String,
@@ -149,7 +149,7 @@ fn read_passphrase_confirmed(io: &mut dyn SecretIo) -> Result<String, String> {
 /// Step-by-step onboard: practice-or-real → escrow warning → init → put → recover → status.
 ///
 /// Passphrase and secret are read only via `io` secret prompts — never argv.
-pub fn run_onboard(
+pub(crate) fn run_onboard(
     io: &mut dyn SecretIo,
     root: PathBuf,
     escrow: PathBuf,
@@ -302,7 +302,7 @@ fn loop_help(io: &mut dyn SecretIo) -> Result<(), String> {
 }
 
 /// Interactive command menu after onboard (or for existing vaults).
-pub fn run_loop(
+pub(crate) fn run_loop(
     io: &mut dyn SecretIo,
     root: PathBuf,
     escrow: Option<PathBuf>,
@@ -348,7 +348,7 @@ pub fn run_loop(
                 io.print_line(&body)?;
             }
             "list" | "ls" => {
-                let names = list_secret_names(&root).map_err(|e| e.to_string())?;
+                let names = list_secret_names(&root);
                 if names.is_empty() {
                     io.print_line("(no named secrets)")?;
                 } else {
@@ -552,7 +552,7 @@ pub fn run_loop(
 }
 
 /// Full interactive entry: optional onboard wizard then loop.
-pub fn run_interactive_session(
+pub(crate) fn run_interactive_session(
     io: &mut dyn SecretIo,
     root: PathBuf,
     escrow: PathBuf,

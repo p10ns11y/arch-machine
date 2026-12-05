@@ -71,6 +71,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo test (tools/keeper)
         run: cargo test --manifest-path tools/keeper/Cargo.toml
+      - name: Lints, dead code and unused deps (tools/keeper)
+        run: |
+          cargo install cargo-machete --locked --version 0.10.1
+          bash tools/keeper/scripts/check-lints.sh
 
   # archy control plane — TEA / Grok preload / audit dry-run smoke
   archy:

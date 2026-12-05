@@ -32,6 +32,6 @@ Until rebind, passphrase+offline still reconstruct root (unlock for migration), 
 ## Rules
 
 - Confirmation **releases a share**; it never KDFs the root alone.
-- Public ISP IP / GeoIP confirmations are **rejected**.
+- Public ISP IP / GeoIP cannot be expressed as a confirmation.
 - Healthy ≠ unlocked session; get still needs P or escrow (or strong Yubi path).
 - Prefer `keeper loop` so secrets never appear on argv / shell history.
