@@ -1,4 +1,4 @@
-.PHONY: lint validate-profiles evidence-smoke eye-comfort-test eye-comfort-generate-check ci-help archy archy-release archy-test groxy-test keeper-test
+.PHONY: lint validate-profiles evidence-smoke eye-comfort-test eye-comfort-generate-check ci-help archy archy-release archy-test groxy-test keeper-test security-audit-test
 
 lint:
 	@shellcheck --severity=warning $$(find . -name '*.sh' -not -path './.grok/*' -not -path './logs/*' -not -path './systemd/*' 2>/dev/null) || true
@@ -38,8 +38,12 @@ archy-test:
 groxy-test:
 	cargo test --manifest-path tools/groxy/Cargo.toml
 
+# SSH identity key classification in maintenance/security-audit.sh
+security-audit-test:
+	bash maintenance/test_security_audit_ssh.sh
+
 ci-help:
-	@echo "make lint | validate-profiles | evidence-smoke | eye-comfort-test | eye-comfort-generate-check | archy | archy-test | keeper-test | groxy-test"
+	@echo "make lint | validate-profiles | evidence-smoke | eye-comfort-test | eye-comfort-generate-check | archy | archy-test | keeper-test | groxy-test | security-audit-test"
 
 # Keeper threshold vault tests (also intended for CI — see PR #28 if workflow scope blocks push)
 .PHONY: keeper-test

@@ -11,9 +11,12 @@
 #   config   — weak setup (Lynis summary, sensitive perms, unlocked/no-password users)
 #
 # Exit policy (matches print_summary + --help):
-#   0  clean — no FAIL and no WARN (skips are ok)
+#   0  clean — no FAIL and no WARN (skips and classical findings are ok)
 #   1  one or more WARN findings, no FAIL
 #   2  one or more FAIL findings (malware hit, critical lynis, infected files, etc.)
+# Classical SSH identity keys (Ed25519, ECDSA, RSA, DSA) are a distinct
+# level and do not change the exit code. Post-quantum identity types, if
+# OpenSSH adds them, are not classical. SSH KEX (sntrup761, ML-KEM) is not a key type.
 #
 # Non-interactive: never prompts (archy jobs use null stdin).
 # TOOL REFERENCE: lynis, rkhunter, unhide, clamav (verbose), osv-scanner, grype, syft, npm/pnpm audit
@@ -54,6 +57,7 @@ COUNT_OK=0
 COUNT_WARN=0
 COUNT_FAIL=0
 COUNT_SKIP=0
+COUNT_CLASSICAL=0
 
 # Per-area status: ok | warn | fail | skip
 STATUS_MALWARE="skip"
@@ -104,7 +108,8 @@ security-audit.sh — threat-focused host audit (archy-friendly)
   --dry-run         Print planned checks only
 
 Threat areas: malware | ports | supply | config
-Exit: 0=clean (no warn/fail; skips ok), 1=warn only, 2=fail
+Exit: 0=clean (no warn/fail; skips and classical ok), 1=warn only, 2=fail
+TINFOIL_SSH_DIR   SSH key directory (default: ~/.ssh)
 EOF
                 exit 0
                 ;;
@@ -113,9 +118,11 @@ EOF
     done
 }
 
-parse_audit_args "$@"
-SECURITY_REPORT="$(choose_report_path)"
-: >"$SECURITY_REPORT"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    parse_audit_args "$@"
+    SECURITY_REPORT="$(choose_report_path)"
+    : >"$SECURITY_REPORT"
+fi
 
 report() {
     echo "$*" >>"$SECURITY_REPORT"
@@ -128,12 +135,13 @@ emit() {
     local level="$1" area="$2" msg="$3"
     local tag
     case "$level" in
-        ok)   tag="ok";   COUNT_OK=$((COUNT_OK + 1)) ;;
-        warn) tag="!";    COUNT_WARN=$((COUNT_WARN + 1)) ;;
-        fail) tag="x";    COUNT_FAIL=$((COUNT_FAIL + 1)) ;;
-        skip) tag="·";    COUNT_SKIP=$((COUNT_SKIP + 1)) ;;
-        info) tag="·"; ;;
-        *)    tag="·"; ;;
+        ok)        tag="ok"; COUNT_OK=$((COUNT_OK + 1)) ;;
+        warn)      tag="!";  COUNT_WARN=$((COUNT_WARN + 1)) ;;
+        fail)      tag="x";  COUNT_FAIL=$((COUNT_FAIL + 1)) ;;
+        skip)      tag="·";  COUNT_SKIP=$((COUNT_SKIP + 1)) ;;
+        classical) tag="c";  COUNT_CLASSICAL=$((COUNT_CLASSICAL + 1)) ;;
+        info)      tag="·" ;;
+        *)         tag="·" ;;
     esac
     printf '[%s] %-8s %s\n' "$tag" "$area" "$msg"
     report "[$level] [$area] $msg"
@@ -534,6 +542,116 @@ scan_config_lynis() {
     fi
 }
 
+ssh_key_alg_class() {
+    local alg="$1"
+    local low
+    low=$(printf '%s' "$alg" | tr '[:upper:]' '[:lower:]')
+    case "$low" in
+        ssh-rsa|rsa) echo "classical ssh-rsa" ;;
+        ssh-dss|dsa) echo "classical ssh-dss" ;;
+        ssh-ed25519|ed25519|ed25519-sk|sk-ssh-ed25519@openssh.com) echo "classical ssh-ed25519" ;;
+        ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ecdsa|ecdsa-sk|sk-ecdsa-sha2-nistp256@openssh.com) echo "classical $low" ;;
+        *mlkem*|*ml-kem*|*sntrup*|*mldsa*|*ml-dsa*|*slhdsa*|*slh-dsa*|*sphincs*|*dilithium*|*kyber*)
+            echo "post-quantum $alg"
+            ;;
+        "" ) echo "unknown unknown" ;;
+        *) echo "unknown $alg" ;;
+    esac
+}
+
+ssh_key_first_line() {
+    local line=""
+    IFS= read -r line < "$1" || true
+    printf '%s' "$line"
+}
+
+ssh_key_looks_like_key() {
+    local line
+    line=$(ssh_key_first_line "$1")
+    case "$line" in
+        "-----BEGIN "*" KEY-----") return 0 ;;
+        ssh-*|ecdsa-*|sk-ssh-*|sk-ecdsa-*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+classify_ssh_key_file() {
+    local f="$1" line first raw typ
+    if [[ ! -f "$f" ]]; then
+        echo "unknown unreadable"
+        return
+    fi
+    line=$(ssh_key_first_line "$f")
+    first=${line%% *}
+    case "$first" in
+        ssh-*|ecdsa-*|sk-ssh-*|sk-ecdsa-*)
+            ssh_key_alg_class "$first"
+            return
+            ;;
+    esac
+    case "$line" in
+        "-----BEGIN RSA"*)
+            ssh_key_alg_class ssh-rsa
+            return
+            ;;
+        "-----BEGIN EC"*)
+            ssh_key_alg_class ecdsa
+            return
+            ;;
+        "-----BEGIN DSA"*)
+            ssh_key_alg_class ssh-dss
+            return
+            ;;
+    esac
+    raw=$(ssh-keygen -l -f "$f" </dev/null 2>/dev/null || true)
+    raw=$(printf '%s' "$raw" | head -n 1)
+    typ=""
+    if [[ "$raw" =~ \(([A-Za-z0-9@._-]+)\)$ ]]; then
+        typ="${BASH_REMATCH[1]}"
+    fi
+    if [[ -n "$typ" ]]; then
+        ssh_key_alg_class "$typ"
+        return
+    fi
+    echo "unknown unknown"
+}
+
+scan_config_ssh_keys() {
+    local ssh_dir="${TINFOIL_SSH_DIR:-$HOME/.ssh}"
+    local f base class alg found=0
+    if [[ ! -d "$ssh_dir" ]]; then
+        emit skip config "ssh keys: no directory"
+        return
+    fi
+    while IFS= read -r -d '' f; do
+        base=$(basename "$f")
+        case "$base" in
+            config|known_hosts|known_hosts.old|authorized_keys|authorized_keys2|environment|rc)
+                continue
+                ;;
+        esac
+        ssh_key_looks_like_key "$f" || continue
+        found=1
+        read -r class alg < <(classify_ssh_key_file "$f")
+        case "$class" in
+            classical)
+                emit classical config "$f: classical (not post-quantum) ($alg)"
+                ;;
+            post-quantum)
+                emit ok config "$f: post-quantum key type ($alg)"
+                set_area_status config ok
+                ;;
+            *)
+                emit info config "$f: unknown ssh key type ($alg); not assumed classical"
+                ;;
+        esac
+    done < <(find "$ssh_dir" -maxdepth 1 -type f -print0 2>/dev/null)
+
+    if [[ "$found" -eq 0 ]]; then
+        emit skip config "ssh keys: no key files found"
+    fi
+}
+
 scan_config_perms() {
     local issues=0
     # sshd_config is commonly 644 on Arch; only flag private key material + shadow.
@@ -588,7 +706,7 @@ scan_config() {
     report "=== config ==="
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        emit skip config "dry-run: would run lynis/perms/users"
+        emit skip config "dry-run: would run lynis/perms/ssh-keys/users"
         set_area_status config skip
         echo ""
         return
@@ -597,10 +715,12 @@ scan_config() {
     if [[ "$AUDIT_MODE" == "global" ]]; then
         scan_config_lynis
         scan_config_perms
+        scan_config_ssh_keys
         scan_config_users
     else
         emit info config "project mode: host lynis/users skipped"
         scan_config_perms
+        scan_config_ssh_keys
         set_area_status config ok
     fi
     echo ""
@@ -620,8 +740,8 @@ print_summary() {
 
     echo "## SUMMARY"
     echo "malware=$STATUS_MALWARE  ports=$STATUS_PORTS  supply=$STATUS_SUPPLY  config=$STATUS_CONFIG"
-    echo "counts ok=$COUNT_OK warn=$COUNT_WARN fail=$COUNT_FAIL skip=$COUNT_SKIP"
-    echo "exit=$AUDIT_EXIT  (0=clean 1=warn 2=fail)"
+    echo "counts ok=$COUNT_OK warn=$COUNT_WARN fail=$COUNT_FAIL skip=$COUNT_SKIP classical=$COUNT_CLASSICAL"
+    echo "exit=$AUDIT_EXIT  (0=clean 1=warn 2=fail; classical does not change exit)"
     echo "report=$SECURITY_REPORT"
     if [[ "$AUDIT_EXIT" -eq 0 ]]; then
         echo "next: review report if skips; keep weekly audit"
@@ -634,7 +754,7 @@ print_summary() {
     report ""
     report "=== SUMMARY ==="
     report "malware=$STATUS_MALWARE ports=$STATUS_PORTS supply=$STATUS_SUPPLY config=$STATUS_CONFIG"
-    report "ok=$COUNT_OK warn=$COUNT_WARN fail=$COUNT_FAIL skip=$COUNT_SKIP exit=$AUDIT_EXIT"
+    report "ok=$COUNT_OK warn=$COUNT_WARN fail=$COUNT_FAIL skip=$COUNT_SKIP classical=$COUNT_CLASSICAL exit=$AUDIT_EXIT"
 }
 
 main() {
@@ -662,4 +782,6 @@ main() {
     exit "$AUDIT_EXIT"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

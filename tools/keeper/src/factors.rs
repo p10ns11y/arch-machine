@@ -45,12 +45,26 @@ pub(crate) enum FactorError {
     Crypto(#[from] CryptoError),
     #[error("confirmation cannot unlock any share: {0}")]
     Denied(String),
+    #[error("YubiKey HMAC-SHA1 challenge-response is never the only factor")]
+    YubiSoleFactor,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Msg(String),
+}
+
+/// Refuse unlock when every confirmation is a YubiKey.
+pub(crate) fn reject_sole_yubi_factor(confirmations: &[Confirmation]) -> Result<(), FactorError> {
+    if !confirmations.is_empty()
+        && confirmations
+            .iter()
+            .all(|c| matches!(c, Confirmation::YubiKey { .. }))
+    {
+        return Err(FactorError::YubiSoleFactor);
+    }
+    Ok(())
 }
 
 /// Stable-ish local machine fingerprint material (hashed). Not a root secret.
@@ -298,5 +312,36 @@ mod tests {
         .unwrap();
         assert_eq!(released.len(), 2);
         assert_eq!(shamir_combine(&released, 2).unwrap(), secret);
+    }
+
+    #[test]
+    fn reject_sole_yubi_factor_even_with_two_yubi_confirmations() {
+        let solo = [Confirmation::YubiKey {
+            response: vec![1, 2, 3],
+        }];
+        assert!(matches!(
+            reject_sole_yubi_factor(&solo),
+            Err(FactorError::YubiSoleFactor)
+        ));
+        let two_yubi = [
+            Confirmation::YubiKey {
+                response: vec![1],
+            },
+            Confirmation::YubiKey {
+                response: vec![2],
+            },
+        ];
+        assert!(matches!(
+            reject_sole_yubi_factor(&two_yubi),
+            Err(FactorError::YubiSoleFactor)
+        ));
+        let with_pass = [
+            Confirmation::YubiKey {
+                response: vec![1],
+            },
+            Confirmation::Passphrase("other-factor".into()),
+        ];
+        assert!(reject_sole_yubi_factor(&with_pass).is_ok());
+        assert!(reject_sole_yubi_factor(&[]).is_ok());
     }
 }
