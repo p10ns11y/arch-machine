@@ -1502,12 +1502,9 @@ mod tests {
                 e.display()
             );
         }
+        // Passphrase + escrow only: the device blob is bound to the machine that ran the old binary.
         let r = unlock_passphrase_and_escrow(&root, PRE55_PASS, &escrow).unwrap();
         assert_eq!(open_named(&root, &r, "alpha").unwrap(), "pre55-secret-value");
-        assert_eq!(
-            get_secret_with_escrow(&root, &escrow, "alpha").unwrap(),
-            "pre55-secret-value"
-        );
     }
 
     #[test]
