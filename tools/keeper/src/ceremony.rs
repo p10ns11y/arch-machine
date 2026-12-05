@@ -1347,6 +1347,34 @@ mod tests {
     }
 
     const LEGACY_PASS: &str = "legacy-fixture-passphrase";
+    const PRE55_PASS: &str = "pre55-sentinel-fixture-pass";
+
+    fn pre55_sentinel_vault_copy() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre55-sentinel-vault");
+        let dir = tempdir().unwrap();
+        copy_tree(&src, dir.path());
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("escrow.json");
+        (dir, root, escrow)
+    }
+
+    fn json_files_under(root: &Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        collect_json_files(root, &mut out);
+        out
+    }
+
+    fn collect_json_files(p: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(p).unwrap().flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                collect_json_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                out.push(path);
+            }
+        }
+    }
+
 
     fn legacy_vault_copy() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-vault-v2");
@@ -1441,6 +1469,45 @@ mod tests {
         let canary = open_blob(&root, &r, &cb, CANARY_AAD, ce).unwrap();
         assert_eq!(canary.as_slice(), CANARY_PLAINTEXT.as_bytes());
         assert!(!Paths::new(&root).secret_envelope("alpha").exists(), "reads must not migrate");
+    }
+
+    #[test]
+    fn pre55_sentinel_binary_vault_loads_and_reconstructs() {
+        let (_dir, root, escrow) = pre55_sentinel_vault_copy();
+        let paths = Paths::new(&root);
+        assert!(!root.join("shares").join("knowledge.sealed.json").exists());
+        let meta = read_meta(&root).unwrap().expect("meta");
+        assert_eq!(
+            meta.factors,
+            vec!["passphrase".to_string(), "offline".into(), "device".into()]
+        );
+        let device: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.device_blob()).unwrap()).unwrap();
+        assert_eq!(device["role"].as_str(), Some("device"));
+        for e in json_files_under(&root) {
+            let lower = std::fs::read_to_string(&e).unwrap().to_ascii_lowercase();
+            assert!(
+                !lower.contains("knowledge"),
+                "knowledge must not appear in {}",
+                e.display()
+            );
+            assert!(
+                !lower.contains("publicip") && !lower.contains("public_ip"),
+                "public IP must not appear in {}",
+                e.display()
+            );
+            assert!(
+                !lower.contains("geoip") && !lower.contains("geo_ip"),
+                "geoip must not appear in {}",
+                e.display()
+            );
+        }
+        let r = unlock_passphrase_and_escrow(&root, PRE55_PASS, &escrow).unwrap();
+        assert_eq!(open_named(&root, &r, "alpha").unwrap(), "pre55-secret-value");
+        assert_eq!(
+            get_secret_with_escrow(&root, &escrow, "alpha").unwrap(),
+            "pre55-secret-value"
+        );
     }
 
     #[test]

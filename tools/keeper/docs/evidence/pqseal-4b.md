@@ -106,9 +106,10 @@ Final `src/pqseal.rs` sha256 (the Ensembly copy must match it byte for byte): `6
 | `ceremony::tests::envelope_bytes_at_legacy_path_are_refused` | an envelope at `.sealed.json` is refused |
 | `ceremony::tests::stale_legacy_file_next_to_valid_envelope_is_removed_on_write` | crash leftover from an interrupted reseal is cleaned on the next write |
 | `ceremony::tests::corrupt_envelope_keeps_legacy_file` | a bad envelope never causes the legacy copy to be dropped |
+| `ceremony::tests::pre55_sentinel_binary_vault_loads_and_reconstructs` | vault files written by the 95d8f0f binary load; passphrase+escrow reconstructs; no knowledge or IP fields on disk |
 | `store::tests::atomic_write_replaces_and_leaves_no_temp_files` | atomic replace, mode 600, no temp leftovers |
 
-`cargo test --manifest-path tools/keeper/Cargo.toml`: 63 unit + 10 CLI integration, all pass. The fixture `tests/fixtures/legacy-vault-v2` is a throwaway vault built with the previous code, using a fake passphrase and fingerprint; it holds no real data.
+`cargo test --manifest-path tools/keeper/Cargo.toml`: 66 unit + 10 CLI integration, all pass. The fixture `tests/fixtures/legacy-vault-v2` is a throwaway vault built with the previous code, using a fake passphrase and fingerprint; it holds no real data. `tests/fixtures/pre55-sentinel-vault` was written by the pre-#55 sentinel (`95d8f0f`) keeper binary in a temp HOME and temp root; `pre55_sentinel_binary_vault_loads_and_reconstructs` loads it and reconstructs with passphrase plus escrow. Confirmation was never serialized. On every sentinel revision, nothing in the CLI, ceremony or interactive path wrote a knowledge blob or a Knowledge share role, and PublicIp/GeoIp never reached disk.
 
 KAT provenance: `src/pqseal/xwing-draft06-vectors.json` comes from the RustCrypto `x-wing` 0.1.1 test vectors. The seed, eseed and shared secret of all 3, and the ciphertexts of vectors 0 and 2, match the draft-connolly-cfrg-xwing-kem-06 text verbatim; the rest are split across page breaks in the text rendering.
 
