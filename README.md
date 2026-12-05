@@ -194,6 +194,25 @@ export GROXY_ALLOW_SELF=1
 Short README: [tools/groxy/README.md](tools/groxy/README.md).  
 Full guide (routing + **Neovim ACP**): [docs/groxy.md](docs/groxy.md).
 
+## Keeper vault
+
+[keeper](tools/keeper/README.md) stores a few high-value secrets (MFA packs, break-glass tokens), not everyday site keys.
+
+Commands: `init`, `put` / `get` (passphrase + device), `put-escrow` / `get-escrow` / `recover` (offline + device), `rebind` on a new machine, optional `enroll-yubikey` then `get --yubi` with a second factor, and `yubi-probe` (must reject a solo YubiKey).
+
+Seal today: ML-KEM-768 alone, then HKDF-SHA256, then AES-256-GCM, with no context binding. A hybrid X-Wing seal is planned until the keeper pqseal PR merges.
+
+The YubiKey HMAC-SHA1 challenge-response slot is classical (fine for HMAC) and never the only factor; it combines with the passphrase or another enrolled factor.
+
+```mermaid
+flowchart LR
+  P["Passphrase, escrow, or device"] --> R["Vault root"]
+  Y["YubiKey HMAC-SHA1 slot"] --> R
+  R --> K["ML-KEM-768, then HKDF, then AES-256-GCM"]
+  K --> S["Named secrets"]
+  K -.-> X["X-Wing seal planned"]
+```
+
 ## Documentation
 
 - [docs/archy.md](docs/archy.md) — control plane in simple English + diagrams (incl. **Grok plugin ↔ archy** cycle)
