@@ -9,8 +9,7 @@ use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const MAGIC: &[u8; 3] = b"PQS";
-/// Envelope version byte written by [`seal`].
-pub const VERSION: u8 = 0x01;
+pub(crate) const VERSION: u8 = 0x01;
 const SECRET_KEY_LEN: usize = 32;
 const PUBLIC_KEY_LEN: usize = 1216;
 const ENC_LEN: usize = 1120;
@@ -19,43 +18,33 @@ const TAG_LEN: usize = 16;
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
-/// Failure from sealing, opening or parsing a key.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Error {
-    /// Any failure to open an envelope.
+pub(crate) enum Error {
     #[error("pqseal: open failed")]
     Open,
-    /// A key has the wrong length or is invalid.
     #[error("pqseal: invalid key")]
     Key,
 }
 
-/// 32-byte X-Wing seed; zeroized on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct SecretKey([u8; SECRET_KEY_LEN]);
+pub(crate) struct SecretKey([u8; SECRET_KEY_LEN]);
 
-/// 1216-byte X-Wing encapsulation key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublicKey([u8; PUBLIC_KEY_LEN]);
+pub(crate) struct PublicKey([u8; PUBLIC_KEY_LEN]);
 
 impl SecretKey {
-    /// Wraps a 32-byte seed.
-    ///
-    /// # Errors
-    /// [`Error::Key`] if `bytes` is not 32 bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let arr: [u8; SECRET_KEY_LEN] = bytes.try_into().map_err(|_| Error::Key)?;
         Ok(Self(arr))
     }
-    /// The seed bytes.
+    #[cfg(test)]
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8; SECRET_KEY_LEN] {
+    pub(crate) fn as_bytes(&self) -> &[u8; SECRET_KEY_LEN] {
         &self.0
     }
-    /// The matching public key.
     #[must_use]
-    pub fn public_key(&self) -> PublicKey {
+    pub(crate) fn public_key(&self) -> PublicKey {
         PublicKey(kem::public_from_secret(&self.0))
     }
 }
@@ -67,45 +56,34 @@ impl std::fmt::Debug for SecretKey {
 }
 
 impl PublicKey {
-    /// Parses and validates a 1216-byte public key.
-    ///
-    /// # Errors
-    /// [`Error::Key`] if `bytes` has the wrong length or is not a valid key.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let arr: [u8; PUBLIC_KEY_LEN] = bytes.try_into().map_err(|_| Error::Key)?;
         if !kem::public_is_valid(&arr) {
             return Err(Error::Key);
         }
         Ok(Self(arr))
     }
-    /// The key bytes.
+    #[cfg(test)]
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8; PUBLIC_KEY_LEN] {
+    pub(crate) fn as_bytes(&self) -> &[u8; PUBLIC_KEY_LEN] {
         &self.0
     }
 }
 
-/// Generates a fresh key pair.
+#[cfg(test)]
 #[must_use]
-pub fn keygen() -> (SecretKey, PublicKey) {
+pub(crate) fn keygen() -> (SecretKey, PublicKey) {
     let (sk, pk) = kem::generate();
     (SecretKey(*sk), PublicKey(pk))
 }
 
-/// Seals `plaintext` to `to`, binding `aad`.
-///
-/// # Errors
-/// [`Error::Key`] if the key is invalid or encryption fails.
-pub fn seal(to: &PublicKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn seal(to: &PublicKey, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
     let (enc, ss) = kem::encapsulate(&to.0)?;
     seal_with(&enc, &ss, plaintext, aad)
 }
 
-/// Opens an envelope sealed with the same `aad`.
-///
-/// # Errors
-/// [`Error::Open`] for every failure.
-pub fn open(sk: &SecretKey, envelope: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn open(sk: &SecretKey, envelope: &[u8], aad: &[u8]) -> Result<Vec<u8>, Error> {
     if envelope.len() < HEADER_LEN + ENC_LEN + TAG_LEN || detect(envelope) != Some(VERSION) {
         return Err(Error::Open);
     }
@@ -125,9 +103,8 @@ pub fn open(sk: &SecretKey, envelope: &[u8], aad: &[u8]) -> Result<Vec<u8>, Erro
         .map_err(|_| Error::Open)
 }
 
-/// Returns the version byte if `bytes` starts with the PQS magic.
 #[must_use]
-pub fn detect(bytes: &[u8]) -> Option<u8> {
+pub(crate) fn detect(bytes: &[u8]) -> Option<u8> {
     if bytes.len() >= HEADER_LEN && &bytes[..3] == MAGIC {
         Some(bytes[3])
     } else {
@@ -190,10 +167,13 @@ mod kem {
     use super::{Error, ENC_LEN, PUBLIC_KEY_LEN, SECRET_KEY_LEN};
     use x_wing::{
         Ciphertext, DecapsulationKey, DecapsulationKeyRejectNonContrib, Decapsulator, Encapsulate,
-        EncapsulationKey, Kem, KeyExport, TryDecapsulate, XWingKem,
+        EncapsulationKey, KeyExport, TryDecapsulate,
     };
+    #[cfg(test)]
+    use x_wing::{Kem, XWingKem};
     use zeroize::{Zeroize, Zeroizing};
 
+    #[cfg(test)]
     pub(super) fn generate() -> (Zeroizing<[u8; SECRET_KEY_LEN]>, [u8; PUBLIC_KEY_LEN]) {
         let (dk, ek) = XWingKem::generate_keypair();
         let sk = Zeroizing::new(*dk.as_bytes());
@@ -209,6 +189,7 @@ mod kem {
         pk
     }
 
+    #[cfg(test)]
     pub(super) fn public_is_valid(pk: &[u8; PUBLIC_KEY_LEN]) -> bool {
         EncapsulationKey::try_from(&pk[..]).is_ok()
     }

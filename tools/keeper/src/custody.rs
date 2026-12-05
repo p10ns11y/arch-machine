@@ -22,10 +22,10 @@ use std::process::{Command, Stdio};
 use thiserror::Error;
 
 /// Public host aliases (docs / CLI only — no real hostnames).
-pub const ALLOWED_ALIASES: &[&str] = &["laptop-1", "laptop-2", "mac-mini", "grok-bot"];
+pub(crate) const ALLOWED_ALIASES: &[&str] = &["laptop-1", "laptop-2", "mac-mini", "grok-bot"];
 
 #[derive(Debug, Error)]
-pub enum CustodyError {
+pub(crate) enum CustodyError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
@@ -36,27 +36,27 @@ pub enum CustodyError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CustodyMap {
+pub(crate) struct CustodyMap {
     pub owners: std::collections::BTreeMap<String, OwnerEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OwnerEntry {
+pub(crate) struct OwnerEntry {
     pub holders: Vec<HolderSpec>,
 }
 
 /// Holder transport: `local:/base/home` or `ssh:user@host`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HolderSpec {
+pub(crate) struct HolderSpec {
     pub alias: String,
     pub transport: String,
     pub target: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct DistributeOpts {
+pub(crate) struct DistributeOpts {
     pub escrow_path: PathBuf,
     pub owner_alias: String,
     pub holders: Vec<HolderSpec>,
@@ -66,7 +66,7 @@ pub struct DistributeOpts {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DistributeResult {
+pub(crate) struct DistributeResult {
     pub ok: bool,
     pub owner_alias: String,
     pub escrow_sha256: String,
@@ -77,7 +77,7 @@ pub struct DistributeResult {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CopiedPeer {
+pub(crate) struct CopiedPeer {
     pub holder_alias: String,
     pub dest: String,
     pub bytes: usize,
@@ -85,13 +85,13 @@ pub struct CopiedPeer {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SkippedPeer {
+pub(crate) struct SkippedPeer {
     pub holder_alias: String,
     pub reason: String,
 }
 
 /// Destination path on a holder for vault owner `owner_alias`.
-pub fn peer_escrow_path(holder_home: &Path, owner_alias: &str) -> PathBuf {
+pub(crate) fn peer_escrow_path(holder_home: &Path, owner_alias: &str) -> PathBuf {
     holder_home
         .join("keeper-escrow")
         .join("peers")
@@ -99,7 +99,7 @@ pub fn peer_escrow_path(holder_home: &Path, owner_alias: &str) -> PathBuf {
         .join("keeper-escrow.json")
 }
 
-pub fn validate_alias(alias: &str) -> Result<(), CustodyError> {
+pub(crate) fn validate_alias(alias: &str) -> Result<(), CustodyError> {
     if ALLOWED_ALIASES.contains(&alias) {
         Ok(())
     } else {
@@ -111,7 +111,7 @@ pub fn validate_alias(alias: &str) -> Result<(), CustodyError> {
 }
 
 /// Parse `alias=local:/path` or `alias=ssh:user@host`.
-pub fn parse_holder_spec(raw: &str) -> Result<HolderSpec, CustodyError> {
+pub(crate) fn parse_holder_spec(raw: &str) -> Result<HolderSpec, CustodyError> {
     let (alias, rest) = raw
         .split_once('=')
         .ok_or_else(|| CustodyError::Msg(format!("holder spec must be alias=transport:target, got: {raw}")))?;
@@ -135,7 +135,7 @@ pub fn parse_holder_spec(raw: &str) -> Result<HolderSpec, CustodyError> {
 }
 
 /// Refuse if passphrase material would co-ship with escrow (law 8).
-pub fn assert_no_passphrase_co_ship(escrow_path: &Path, extra_paths: &[PathBuf]) -> Result<(), CustodyError> {
+pub(crate) fn assert_no_passphrase_co_ship(escrow_path: &Path, extra_paths: &[PathBuf]) -> Result<(), CustodyError> {
     if std::env::var("KEEPER_PASSPHRASE").is_ok() {
         return Err(CustodyError::Msg(
             "refusing distribute: unset KEEPER_PASSPHRASE — passphrase must not travel with escrow".into(),
@@ -170,7 +170,7 @@ pub fn assert_no_passphrase_co_ship(escrow_path: &Path, extra_paths: &[PathBuf])
 }
 
 /// Read escrow as opaque bytes; validate ShareJson shape only (no secret fields).
-pub fn read_opaque_escrow(path: &Path) -> Result<(Vec<u8>, ShareJson), CustodyError> {
+pub(crate) fn read_opaque_escrow(path: &Path) -> Result<(Vec<u8>, ShareJson), CustodyError> {
     let bytes = fs::read(path)?;
     let v: serde_json::Value = serde_json::from_slice(&bytes)?;
     if !v.is_object() {
@@ -199,12 +199,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Owner endpoint alive: escrow file readable.
-pub fn owner_reachable(escrow_path: &Path) -> bool {
+pub(crate) fn owner_reachable(escrow_path: &Path) -> bool {
     escrow_path.is_file()
 }
 
 /// Holder endpoint alive check (law 9).
-pub fn holder_reachable(spec: &HolderSpec) -> bool {
+pub(crate) fn holder_reachable(spec: &HolderSpec) -> bool {
     match spec.transport.as_str() {
         "local" => PathBuf::from(&spec.target).is_dir(),
         "ssh" => {
@@ -309,13 +309,13 @@ fn write_peer_escrow_ssh(spec: &HolderSpec, dest_remote: &str, bytes: &[u8]) -> 
     Ok(())
 }
 
-pub fn load_custody_map(path: &Path) -> Result<CustodyMap, CustodyError> {
+pub(crate) fn load_custody_map(path: &Path) -> Result<CustodyMap, CustodyError> {
     let raw = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&raw)?)
 }
 
 /// Verify every holder in the map has a peer copy matching owner escrow hash.
-pub fn verify_custody_complete(
+pub(crate) fn verify_custody_complete(
     escrow_path: &Path,
     owner_alias: &str,
     holders: &[HolderSpec],
@@ -374,7 +374,7 @@ fn resolve_holder_dest(spec: &HolderSpec, owner_alias: &str) -> Result<PathBuf, 
 }
 
 /// Push opaque escrow bytes to listed holders.
-pub fn distribute_escrow(opts: &DistributeOpts) -> Result<DistributeResult, CustodyError> {
+pub(crate) fn distribute_escrow(opts: &DistributeOpts) -> Result<DistributeResult, CustodyError> {
     validate_alias(&opts.owner_alias)?;
     assert_no_passphrase_co_ship(&opts.escrow_path, &[])?;
 

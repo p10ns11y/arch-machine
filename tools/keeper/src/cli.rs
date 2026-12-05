@@ -381,7 +381,7 @@ fn run_inner(cli: Cli) -> Result<ExitCode, String> {
         }) => {
             let root = resolve_root(root);
             let v = if yubi {
-                let backend = default_backend(yubi_slot).map_err(|e| e.to_string())?;
+                let backend = default_backend(yubi_slot);
                 if let Some(esc) = escrow {
                     get_secret_yubi_escrow(&root, &esc, &name, backend.as_ref())
                         .map_err(|e| e.to_string())?
@@ -450,7 +450,7 @@ fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             let root = resolve_root(root);
             let pass = read_passphrase()?;
             let yubi = if crate::store::yubi_blob_exists(&root) {
-                Some(default_backend(yubi_slot).map_err(|e| e.to_string())?)
+                Some(default_backend(yubi_slot))
             } else {
                 None
             };
@@ -470,7 +470,7 @@ fn run_inner(cli: Cli) -> Result<ExitCode, String> {
         }
         Some(Commands::List { root }) => {
             let root = resolve_root(root);
-            let names = list_secret_names(&root).map_err(|e| e.to_string())?;
+            let names = list_secret_names(&root);
             for n in names {
                 println!("{n}");
             }
@@ -529,7 +529,7 @@ fn run_inner(cli: Cli) -> Result<ExitCode, String> {
         Some(Commands::EnrollYubikey { escrow, slot, root }) => {
             let root = resolve_root(root);
             let pass = read_passphrase()?;
-            let backend = default_backend(slot).map_err(|e| e.to_string())?;
+            let backend = default_backend(slot);
             let res = enroll_yubikey(&root, &pass, &escrow, backend.as_ref())
                 .map_err(|e| e.to_string())?;
             println!(
@@ -550,7 +550,7 @@ fn run_inner(cli: Cli) -> Result<ExitCode, String> {
         }
         Some(Commands::YubiProbe { slot, root }) => {
             let root = resolve_root(root);
-            let backend = default_backend(slot).map_err(|e| e.to_string())?;
+            let backend = default_backend(slot);
             match try_unlock_yubi_only(&root, backend.as_ref()) {
                 Ok(_) => {
                     eprintln!("SECURITY_FAIL: yubikey alone opened root");

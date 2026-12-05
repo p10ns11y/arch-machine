@@ -60,7 +60,7 @@ missing_errors_doc = "warn"              # [lib] document failures under # Error
 missing_assert_message = "warn"          # assert! says what went wrong (quiet inside #[test])
 
 # Suppressions must explain themselves and expire when no longer needed.
-allow_attributes = "warn"                # prefer #[expect] over #[allow] (needs rust-version 1.81+)
+allow_attributes = "deny"                # no #[allow]; #[expect] with a reason where a lint must stay quiet
 allow_attributes_without_reason = "warn" # every suppression says why (needs rust-version 1.81+)
 
 # Unsafe must be justified.

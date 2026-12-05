@@ -41,13 +41,13 @@ use std::path::Path;
 use thiserror::Error;
 
 /// Simple protocol: need any 2 of 3 enrolled factors.
-pub const DEFAULT_K: u8 = 2;
-pub const DEFAULT_N: u8 = 3;
+pub(crate) const DEFAULT_K: u8 = 2;
+pub(crate) const DEFAULT_N: u8 = 3;
 /// Meta schema for simple vaults.
-pub const META_VERSION: u32 = 4;
+pub(crate) const META_VERSION: u32 = 4;
 
 #[derive(Debug, Error)]
-pub enum CeremonyError {
+pub(crate) enum CeremonyError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -62,7 +62,7 @@ pub enum CeremonyError {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EnrollYubiResult {
+pub(crate) struct EnrollYubiResult {
     pub ok: bool,
     pub k: u8,
     pub n: u8,
@@ -73,7 +73,7 @@ pub struct EnrollYubiResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InitResult {
+pub(crate) struct InitResult {
     pub k: u8,
     pub n: u8,
     pub drill_proven: bool,
@@ -84,7 +84,7 @@ pub struct InitResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Status {
+pub(crate) struct Status {
     pub exists: bool,
     pub healthy: bool,
     pub drill_proven: bool,
@@ -117,7 +117,7 @@ pub struct Status {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DrillResult {
+pub(crate) struct DrillResult {
     pub ok: bool,
     pub canary_ok: bool,
     pub drill_proven: bool,
@@ -285,7 +285,7 @@ fn migrate_on_write(root: &Path, r: &[u8]) -> Result<pqseal::SecretKey, Ceremony
 }
 
 /// Init simple vault: k=2 n=3 (passphrase, offline, device). No knowledge factor.
-pub fn init_vault(
+pub(crate) fn init_vault(
     root: &Path,
     passphrase: &str,
     escrow_path: &Path,
@@ -294,7 +294,7 @@ pub fn init_vault(
 }
 
 /// Init with optional device fingerprint override (tests / rebind simulation).
-pub fn init_vault_with_fingerprint(
+pub(crate) fn init_vault_with_fingerprint(
     root: &Path,
     passphrase: &str,
     escrow_path: &Path,
@@ -362,7 +362,7 @@ pub fn init_vault_with_fingerprint(
 }
 
 /// Floor k so disk cannot weaken policy below protocol default for this vault shape.
-pub fn effective_threshold(meta_k: u8, meta_n: u8) -> Result<u8, CeremonyError> {
+pub(crate) fn effective_threshold(meta_k: u8, meta_n: u8) -> Result<u8, CeremonyError> {
     if meta_n < DEFAULT_N {
         return Err(CeremonyError::Msg(format!(
             "policy n={meta_n} below protocol DEFAULT_N={DEFAULT_N}"
@@ -391,9 +391,7 @@ fn reconstruct_root(
     let released = release_shares_from_confirmations(
         confirmations,
         wrap.as_ref(),
-        None,
         device_blob.as_ref(),
-        None, // knowledge unused in simple model
         yubi_blob.as_ref(),
         fingerprint_override,
     )?;
@@ -420,7 +418,7 @@ fn yubi_response_for_root(
 }
 
 /// Strong path: YubiKey + device (no passphrase).
-pub fn unlock_yubi_device(
+pub(crate) fn unlock_yubi_device(
     root: &Path,
     backend: &dyn YubiChallenge,
 ) -> Result<Vec<u8>, CeremonyError> {
@@ -437,7 +435,7 @@ pub fn unlock_yubi_device(
 }
 
 /// Strong path: YubiKey + offline escrow.
-pub fn unlock_yubi_escrow(
+pub(crate) fn unlock_yubi_escrow(
     root: &Path,
     escrow_path: &Path,
     backend: &dyn YubiChallenge,
@@ -456,26 +454,8 @@ pub fn unlock_yubi_escrow(
     )
 }
 
-/// Strong path: YubiKey + passphrase.
-pub fn unlock_yubi_passphrase(
-    root: &Path,
-    passphrase: &str,
-    backend: &dyn YubiChallenge,
-) -> Result<Vec<u8>, CeremonyError> {
-    refuse_yubi_mock_with_secrets(root)?;
-    let response = yubi_response_for_root(root, backend)?;
-    reconstruct_root(
-        root,
-        &[
-            Confirmation::YubiKey { response },
-            Confirmation::Passphrase(passphrase.into()),
-        ],
-        None,
-    )
-}
-
 /// Enroll YubiKey as 4th share; re-split k=2 n=4. Requires passphrase + rewrite of offline escrow.
-pub fn enroll_yubikey(
+pub(crate) fn enroll_yubikey(
     root: &Path,
     passphrase: &str,
     escrow_path: &Path,
@@ -535,7 +515,7 @@ pub fn enroll_yubikey(
 }
 
 /// Status/enroll model string from whether YubiKey share is enrolled.
-pub fn model_label(yubi_enrolled: bool) -> &'static str {
+pub(crate) fn model_label(yubi_enrolled: bool) -> &'static str {
     if yubi_enrolled {
         "any-2-of-4-strong-yubi"
     } else {
@@ -544,7 +524,7 @@ pub fn model_label(yubi_enrolled: bool) -> &'static str {
 }
 
 /// True if vault already has at least one named sealed secret (not just canary).
-pub fn vault_has_named_secrets(root: &Path) -> bool {
+pub(crate) fn vault_has_named_secrets(root: &Path) -> bool {
     let dir = root.join("secrets");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return false;
@@ -560,7 +540,7 @@ pub fn vault_has_named_secrets(root: &Path) -> bool {
 
 /// Refuse mock YubiKey backend when the vault already holds real secrets.
 /// Override for intentional CI: `KEEPER_ALLOW_YUBI_MOCK=1`.
-pub fn refuse_yubi_mock_with_secrets(root: &Path) -> Result<(), CeremonyError> {
+pub(crate) fn refuse_yubi_mock_with_secrets(root: &Path) -> Result<(), CeremonyError> {
     let mock_on = std::env::var("KEEPER_YUBI_MOCK_SECRET")
         .map(|s| !s.is_empty())
         .unwrap_or(false);
@@ -578,12 +558,12 @@ pub fn refuse_yubi_mock_with_secrets(root: &Path) -> Result<(), CeremonyError> {
 }
 
 /// Daily unlock: passphrase + this machine (k=2).
-pub fn unlock_daily(root: &Path, passphrase: &str) -> Result<Vec<u8>, CeremonyError> {
+pub(crate) fn unlock_daily(root: &Path, passphrase: &str) -> Result<Vec<u8>, CeremonyError> {
     unlock_daily_with_fingerprint(root, passphrase, None)
 }
 
 /// Daily unlock with optional device fingerprint override (tests / rebind).
-pub fn unlock_daily_with_fingerprint(
+pub(crate) fn unlock_daily_with_fingerprint(
     root: &Path,
     passphrase: &str,
     fingerprint: Option<&[u8]>,
@@ -599,7 +579,7 @@ pub fn unlock_daily_with_fingerprint(
 }
 
 /// Forgot-passphrase / recover unlock: offline escrow + this machine.
-pub fn unlock_with_escrow(root: &Path, escrow_path: &Path) -> Result<Vec<u8>, CeremonyError> {
+pub(crate) fn unlock_with_escrow(root: &Path, escrow_path: &Path) -> Result<Vec<u8>, CeremonyError> {
     reconstruct_root(
         root,
         &[
@@ -613,7 +593,7 @@ pub fn unlock_with_escrow(root: &Path, escrow_path: &Path) -> Result<Vec<u8>, Ce
 }
 
 /// New machine (or no device blob): passphrase + offline escrow.
-pub fn unlock_passphrase_and_escrow(
+pub(crate) fn unlock_passphrase_and_escrow(
     root: &Path,
     passphrase: &str,
     escrow_path: &Path,
@@ -648,22 +628,22 @@ fn seal_named(root: &Path, r: &[u8], name: &str, value: &str) -> Result<(), Cere
     Ok(())
 }
 
-pub fn put_secret(root: &Path, passphrase: &str, name: &str, value: &str) -> Result<(), CeremonyError> {
+pub(crate) fn put_secret(root: &Path, passphrase: &str, name: &str, value: &str) -> Result<(), CeremonyError> {
     let r = unlock_daily(root, passphrase)?;
     seal_named(root, &r, name, value)
 }
 
 /// Get via daily path (passphrase + device).
-pub fn get_secret(root: &Path, passphrase: &str, name: &str) -> Result<String, CeremonyError> {
+pub(crate) fn get_secret(root: &Path, passphrase: &str, name: &str) -> Result<String, CeremonyError> {
     let r = unlock_daily(root, passphrase)?;
     open_named(root, &r, name)
 }
 
 /// List named sealed secrets (no unlock).
-pub fn list_secret_names(root: &Path) -> Result<Vec<String>, CeremonyError> {
+pub(crate) fn list_secret_names(root: &Path) -> Vec<String> {
     let dir = root.join("secrets");
     let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Ok(vec![]);
+        return vec![];
     };
     let mut names: Vec<String> = rd
         .flatten()
@@ -677,12 +657,12 @@ pub fn list_secret_names(root: &Path) -> Result<Vec<String>, CeremonyError> {
         .collect();
     names.sort();
     names.dedup();
-    Ok(names)
+    names
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PassphraseChangeResult {
+pub(crate) struct PassphraseChangeResult {
     pub ok: bool,
     pub path: &'static str,
     pub escrow_rewritten: bool,
@@ -692,7 +672,7 @@ pub struct PassphraseChangeResult {
 
 /// Change passphrase **without re-splitting root** (secrets stay under same PQ seals).
 /// Needs current passphrase + this device (daily path). Escrow unchanged.
-pub fn change_passphrase(
+pub(crate) fn change_passphrase(
     root: &Path,
     old_passphrase: &str,
     new_passphrase: &str,
@@ -724,7 +704,7 @@ pub fn change_passphrase(
 /// Set a **new** passphrase when the old one is forgotten (same machine).
 /// Reconstructs root with offline escrow + device, re-splits shares, rewrites escrow.
 /// Named secrets remain open under the same root after re-split.
-pub fn reset_passphrase_with_escrow(
+pub(crate) fn reset_passphrase_with_escrow(
     root: &Path,
     escrow_path: &Path,
     new_passphrase: &str,
@@ -768,7 +748,7 @@ pub fn reset_passphrase_with_escrow(
 }
 
 /// Get without passphrase: offline escrow + device (same as recover path).
-pub fn get_secret_with_escrow(
+pub(crate) fn get_secret_with_escrow(
     root: &Path,
     escrow_path: &Path,
     name: &str,
@@ -778,7 +758,7 @@ pub fn get_secret_with_escrow(
 }
 
 /// Put without passphrase: offline escrow + device (same as recover path).
-pub fn put_secret_with_escrow(
+pub(crate) fn put_secret_with_escrow(
     root: &Path,
     escrow_path: &Path,
     name: &str,
@@ -789,7 +769,7 @@ pub fn put_secret_with_escrow(
 }
 
 /// Get via strong path: YubiKey + device.
-pub fn get_secret_yubi_device(
+pub(crate) fn get_secret_yubi_device(
     root: &Path,
     name: &str,
     backend: &dyn YubiChallenge,
@@ -799,7 +779,7 @@ pub fn get_secret_yubi_device(
 }
 
 /// Get via strong path: YubiKey + escrow.
-pub fn get_secret_yubi_escrow(
+pub(crate) fn get_secret_yubi_escrow(
     root: &Path,
     escrow_path: &Path,
     name: &str,
@@ -810,7 +790,7 @@ pub fn get_secret_yubi_escrow(
 }
 
 /// Attempt unlock with **only** YubiKey (must fail for k=2).
-pub fn try_unlock_yubi_only(
+pub(crate) fn try_unlock_yubi_only(
     root: &Path,
     backend: &dyn YubiChallenge,
 ) -> Result<Vec<u8>, CeremonyError> {
@@ -818,7 +798,7 @@ pub fn try_unlock_yubi_only(
     reconstruct_root(root, &[Confirmation::YubiKey { response }], None)
 }
 
-pub fn status(root: &Path) -> Result<Status, CeremonyError> {
+pub(crate) fn status(root: &Path) -> Result<Status, CeremonyError> {
     match read_meta(root)? {
         None => Ok(Status {
             exists: false,
@@ -876,7 +856,7 @@ pub fn status(root: &Path) -> Result<Status, CeremonyError> {
 }
 
 /// No-passphrase recovery + mark drill proven: offline + device.
-pub fn recover_without_passphrase(
+pub(crate) fn recover_without_passphrase(
     root: &Path,
     escrow_path: &Path,
 ) -> Result<DrillResult, CeremonyError> {
@@ -898,11 +878,12 @@ pub fn recover_without_passphrase(
     })
 }
 
-pub fn drill(root: &Path, escrow_path: &Path) -> Result<DrillResult, CeremonyError> {
+pub(crate) fn drill(root: &Path, escrow_path: &Path) -> Result<DrillResult, CeremonyError> {
     recover_without_passphrase(root, escrow_path)
 }
 
-pub fn recover_with_confirmations(
+#[cfg(test)]
+pub(crate) fn recover_with_confirmations(
     root: &Path,
     confirmations: &[Confirmation],
     fingerprint_override: Option<&[u8]>,
@@ -912,7 +893,7 @@ pub fn recover_with_confirmations(
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RebindResult {
+pub(crate) struct RebindResult {
     pub ok: bool,
     pub k: u8,
     pub n: u8,
@@ -929,7 +910,7 @@ pub struct RebindResult {
 /// Clears drill_proven — operator must recover once on the new binding.
 ///
 /// If YubiKey is enrolled, `yubi` backend is required to reseal the hardware share.
-pub fn rebind_device(
+pub(crate) fn rebind_device(
     root: &Path,
     passphrase: &str,
     escrow_path: &Path,
@@ -1083,28 +1064,6 @@ mod tests {
             None,
         );
         assert!(err2.is_err());
-    }
-
-    #[test]
-    fn public_ip_cannot_unlock() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("vault");
-        let escrow = dir.path().join("off.json");
-        init_vault(&root, "pass-cccc", &escrow).unwrap();
-        let err = recover_with_confirmations(
-            &root,
-            &[
-                Confirmation::OfflineFile {
-                    path: escrow.clone(),
-                },
-                Confirmation::PublicIp("203.0.113.9".into()),
-            ],
-            None,
-        );
-        assert!(matches!(
-            err,
-            Err(CeremonyError::Factor(FactorError::IpTrustForbidden))
-        ));
     }
 
     #[test]
@@ -1399,7 +1358,7 @@ mod tests {
         assert_eq!(pqseal::detect(&bytes), Some(pqseal::VERSION));
         assert!(!paths.secret("api.key").exists());
         assert_eq!(open_named(&root, &r, "api.key").unwrap(), "v1");
-        assert_eq!(list_secret_names(&root).unwrap(), vec!["api.key".to_string()]);
+        assert_eq!(list_secret_names(&root), vec!["api.key".to_string()]);
         assert!(vault_has_named_secrets(&root));
     }
 
@@ -1478,7 +1437,7 @@ mod tests {
         assert_eq!(open_named(&root, &r, "beta.token").unwrap(), "legacy-value-beta");
         assert_eq!(open_named(&root, &r, "gamma").unwrap(), "fresh-value");
         assert_eq!(
-            list_secret_names(&root).unwrap(),
+            list_secret_names(&root),
             vec!["alpha".to_string(), "beta.token".to_string(), "gamma".to_string()]
         );
 
@@ -1587,9 +1546,9 @@ mod tests {
         let (_dir, root, escrow) = legacy_vault_copy();
         let paths = Paths::new(&root);
         let r = unlock_passphrase_and_escrow(&root, LEGACY_PASS, &escrow).unwrap();
-        let ek = B64
-            .decode(crate::store::read_pq_ek(&root).unwrap().encapsulation_key)
-            .unwrap();
+        let ek_file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.pq_ek()).unwrap()).unwrap();
+        let ek = B64.decode(ek_file["encapsulationKey"].as_str().unwrap()).unwrap();
         let forged = crate::crypto::seal_hybrid(&ek, b"attacker-value").unwrap();
         let forged_json = serde_json::to_vec(&forged).unwrap();
 
