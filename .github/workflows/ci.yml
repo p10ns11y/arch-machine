@@ -90,3 +90,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo test (tools/groxy)
         run: make groxy-test
+
+  # SSH identity key classification (classical vs other); hard fail
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: SSH key classification tests
+        run: make security-audit-test
