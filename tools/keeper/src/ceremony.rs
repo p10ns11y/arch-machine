@@ -19,8 +19,8 @@ use crate::crypto::{
     CANARY_PLAINTEXT, HYBRID_ALGORITHM,
 };
 use crate::factors::{
-    machine_fingerprint, release_shares_from_confirmations, seal_share_for_device, Confirmation,
-    FactorError,
+    machine_fingerprint, reject_sole_yubi_factor, release_shares_from_confirmations,
+    seal_share_for_device, Confirmation, FactorError,
 };
 // Yubi enroll uses seal_share_for_device + machine_fingerprint above.
 use crate::store::{
@@ -240,6 +240,7 @@ fn reconstruct_root(
     confirmations: &[Confirmation],
     fingerprint_override: Option<&[u8]>,
 ) -> Result<Vec<u8>, CeremonyError> {
+    reject_sole_yubi_factor(confirmations)?;
     let meta = read_meta(root)?.ok_or_else(|| CeremonyError::Msg("no vault".into()))?;
     let k = effective_threshold(meta.k, meta.n)?;
     let wrap = read_passphrase_wrap(root).ok();
@@ -1015,6 +1016,33 @@ mod tests {
             "secret-value-42"
         );
         assert_eq!(get_secret(&root, pass, "tok").unwrap(), "secret-value-42");
+    }
+
+    #[test]
+    fn yubi_alone_refused_even_if_meta_k_is_one() {
+        use crate::yubi::MockYubi;
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("off.json");
+        let pass = "yubi-sole-k1-pass-xx";
+        init_vault(&root, pass, &escrow).unwrap();
+        let y = MockYubi::from_seed("sole-factor-k1-seed");
+        enroll_yubikey(&root, pass, &escrow, &y).unwrap();
+
+        let meta_path = root.join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta["k"] = serde_json::json!(1);
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+
+        let err = try_unlock_yubi_only(&root, &y);
+        assert!(
+            matches!(
+                err,
+                Err(CeremonyError::Factor(FactorError::YubiSoleFactor))
+            ),
+            "solo YubiKey must be refused even if meta.k is 1; err={err:?}"
+        );
     }
 
     #[test]

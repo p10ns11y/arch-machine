@@ -269,7 +269,8 @@ Old device fingerprint no longer opens with passphrase (or escrow) as if still c
 
 Only after practice + real recover drill succeed.
 
-- HMAC-SHA1 challenge-response on a slot (default **2**)
+- HMAC-SHA1 challenge-response on a slot (default **2**). Fine for HMAC, but classical.
+- Never the only factor: it combines with the passphrase or another enrolled factor.
 - `ykchalresp` on PATH
 
 ```bash
@@ -344,8 +345,8 @@ See `docs/KEEPER-ESCROW-CUSTODY.md` for peer layout and laws 8–10 (opaque byte
 | Passphrase share | scrypt wrap under `KEEPER_ROOT` |
 | Offline share | Plaintext **only** in your escrow file |
 | Device share | Sealed to machine fingerprint |
-| YubiKey share (optional) | HMAC-SHA1 challenge-response |
-| Named secrets | Hybrid PQ: ML-KEM-768 + AES-GCM after root reconstruct |
+| YubiKey share (optional) | HMAC-SHA1 challenge-response (classical; never the only factor) |
+| Named secrets | ML-KEM-768, then HKDF-SHA256, then AES-256-GCM (no context binding). Hybrid X-Wing planned (pqseal PR) |
 
 Passphrase is never stored as plaintext. Public ISP IP is never a factor.
 

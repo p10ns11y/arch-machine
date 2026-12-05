@@ -57,6 +57,8 @@ pub enum FactorError {
     Denied(String),
     #[error("public ISP IP / GeoIP must not be used as trust (weight=0)")]
     IpTrustForbidden,
+    #[error("YubiKey HMAC-SHA1 challenge-response is never the only factor")]
+    YubiSoleFactor,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
@@ -82,6 +84,22 @@ pub fn reject_if_ip_trust(c: &Confirmation) -> Result<(), FactorError> {
         Confirmation::PublicIp(_) | Confirmation::GeoIp { .. } => Err(FactorError::IpTrustForbidden),
         _ => Ok(()),
     }
+}
+
+/// Refuse unlock/derive when every positive-weight confirmation is a YubiKey.
+pub fn reject_sole_yubi_factor(confirmations: &[Confirmation]) -> Result<(), FactorError> {
+    let unlock: Vec<&Confirmation> = confirmations
+        .iter()
+        .filter(|c| confirmation_weight(c) > 0)
+        .collect();
+    if !unlock.is_empty()
+        && unlock
+            .iter()
+            .all(|c| matches!(c, Confirmation::YubiKey { .. }))
+    {
+        return Err(FactorError::YubiSoleFactor);
+    }
+    Ok(())
 }
 
 /// Stable-ish local machine fingerprint material (hashed). Not a root secret.
@@ -447,5 +465,36 @@ mod tests {
             Some(&fp),
         );
         assert!(matches!(err, Err(FactorError::IpTrustForbidden)));
+    }
+
+    #[test]
+    fn reject_sole_yubi_factor_even_with_two_yubi_confirmations() {
+        let solo = [Confirmation::YubiKey {
+            response: vec![1, 2, 3],
+        }];
+        assert!(matches!(
+            reject_sole_yubi_factor(&solo),
+            Err(FactorError::YubiSoleFactor)
+        ));
+        let two_yubi = [
+            Confirmation::YubiKey {
+                response: vec![1],
+            },
+            Confirmation::YubiKey {
+                response: vec![2],
+            },
+        ];
+        assert!(matches!(
+            reject_sole_yubi_factor(&two_yubi),
+            Err(FactorError::YubiSoleFactor)
+        ));
+        let with_pass = [
+            Confirmation::YubiKey {
+                response: vec![1],
+            },
+            Confirmation::Passphrase("other-factor".into()),
+        ];
+        assert!(reject_sole_yubi_factor(&with_pass).is_ok());
+        assert!(reject_sole_yubi_factor(&[]).is_ok());
     }
 }
