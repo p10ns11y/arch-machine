@@ -1,11 +1,13 @@
-//! Pure crypto: Shamir over AES GF(256), scrypt passphrase wrap,
-//! hybrid PQ seal (ML-KEM-768 + AES-256-GCM via HKDF-SHA256).
+//! Pure crypto: Shamir over AES GF(256), scrypt passphrase wrap, root wrap,
+//! and the legacy ML-KEM-768 reader. New seals go through `crate::pqseal`.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use hkdf::Hkdf;
-use ml_kem::kem::{Decapsulate, Encapsulate, FromSeed, KeyExport, Kem};
+#[cfg(test)]
+use ml_kem::kem::{Encapsulate, KeyExport, Kem};
+use ml_kem::kem::{Decapsulate, FromSeed};
 use ml_kem::{ml_kem_768, MlKem768, Seed};
 use rand::{Rng, RngCore};
 use scrypt::{scrypt, Params as ScryptParams};
@@ -14,18 +16,17 @@ use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroize;
 
-pub const ROOT_LEN: usize = 32;
-pub const DEFAULT_K: u8 = 2;
-pub const DEFAULT_N: u8 = 3;
-pub const CANARY_PLAINTEXT: &str = "keeper-canary-v1";
+pub(crate) const ROOT_LEN: usize = 32;
+pub(crate) const CANARY_PLAINTEXT: &str = "keeper-canary-v1";
 /// Format version for hybrid PQ sealed secrets (breaking vs classical v1).
-pub const CRYPTO_VERSION: u32 = 2;
-pub const HYBRID_ALGORITHM: &str = "ML-KEM-768 + AES-256-GCM via HKDF-SHA256 (hybrid PQ)";
+pub(crate) const CRYPTO_VERSION: u32 = 2;
+pub(crate) const HYBRID_ALGORITHM: &str = "ML-KEM-768 + AES-256-GCM via HKDF-SHA256 (hybrid PQ)";
+pub(crate) const PQSEAL_ALGORITHM: &str = "pqseal v1: X-Wing (ML-KEM-768 + X25519) + HKDF-SHA256 + AES-256-GCM";
 const HKDF_SALT: &[u8] = b"keeper-mlkem768";
 const HKDF_INFO: &[u8] = b"keeper-v2-hybrid";
 
 #[derive(Debug, Error)]
-pub enum CryptoError {
+pub(crate) enum CryptoError {
     #[error("{0}")]
     Msg(String),
     #[error("wrong passphrase or corrupt wrap")]
@@ -103,13 +104,13 @@ fn eval_poly(coeffs: &[u8], x: u8) -> u8 {
 }
 
 #[derive(Clone, Debug)]
-pub struct Share {
+pub(crate) struct Share {
     pub id: u8,
     pub data: Vec<u8>,
 }
 
 /// Split secret into n shares; any k reconstruct.
-pub fn shamir_split(secret: &[u8], k: u8, n: u8) -> Result<Vec<Share>, CryptoError> {
+pub(crate) fn shamir_split(secret: &[u8], k: u8, n: u8) -> Result<Vec<Share>, CryptoError> {
     if secret.is_empty() {
         return Err(CryptoError::Msg("empty secret".into()));
     }
@@ -141,7 +142,7 @@ pub fn shamir_split(secret: &[u8], k: u8, n: u8) -> Result<Vec<Share>, CryptoErr
 }
 
 /// Reconstruct with at least k shares.
-pub fn shamir_combine(shares: &[Share], k: u8) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn shamir_combine(shares: &[Share], k: u8) -> Result<Vec<u8>, CryptoError> {
     let k = k as usize;
     if shares.len() < k {
         return Err(CryptoError::Msg(format!("need at least {k} shares")));
@@ -177,14 +178,14 @@ pub fn shamir_combine(shares: &[Share], k: u8) -> Result<Vec<u8>, CryptoError> {
     Ok(secret)
 }
 
-pub fn generate_root() -> Vec<u8> {
+pub(crate) fn generate_root() -> Vec<u8> {
     let mut r = vec![0u8; ROOT_LEN];
     rand::thread_rng().fill_bytes(&mut r);
     r
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PassphraseWrap {
+pub(crate) struct PassphraseWrap {
     pub v: u32,
     pub kdf: String,
     pub salt: String,
@@ -203,7 +204,7 @@ fn scrypt_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], CryptoError> {
     Ok(key)
 }
 
-pub fn wrap_with_passphrase(share_data: &[u8], share_id: u8, passphrase: &str) -> Result<PassphraseWrap, CryptoError> {
+pub(crate) fn wrap_with_passphrase(share_data: &[u8], share_id: u8, passphrase: &str) -> Result<PassphraseWrap, CryptoError> {
     if passphrase.is_empty() {
         return Err(CryptoError::Msg("passphrase required".into()));
     }
@@ -228,7 +229,7 @@ pub fn wrap_with_passphrase(share_data: &[u8], share_id: u8, passphrase: &str) -
     })
 }
 
-pub fn unwrap_with_passphrase(wrapped: &PassphraseWrap, passphrase: &str) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn unwrap_with_passphrase(wrapped: &PassphraseWrap, passphrase: &str) -> Result<Vec<u8>, CryptoError> {
     let salt = B64
         .decode(&wrapped.salt)
         .map_err(|e| CryptoError::Msg(format!("salt: {e}")))?;
@@ -253,7 +254,7 @@ pub fn unwrap_with_passphrase(wrapped: &PassphraseWrap, passphrase: &str) -> Res
 /// Hybrid PQ sealed secret (canary / put payloads).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Sealed {
+pub(crate) struct Sealed {
     pub v: u32,
     pub algorithm: String,
     /// ML-KEM-768 ciphertext (base64).
@@ -264,7 +265,7 @@ pub struct Sealed {
 
 /// Classical AES wrap of PQ decapsulation seed under threshold root R.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RootWrapped {
+pub(crate) struct RootWrapped {
     pub v: u32,
     pub purpose: String,
     pub nonce: String,
@@ -272,7 +273,8 @@ pub struct RootWrapped {
 }
 
 /// Generate ML-KEM-768 keypair; returns (decapsulation_seed 64B, encapsulation_key bytes).
-pub fn generate_pq_keypair() -> (Vec<u8>, Vec<u8>) {
+#[cfg(test)]
+pub(crate) fn generate_pq_keypair() -> (Vec<u8>, Vec<u8>) {
     let (dk, ek) = MlKem768::generate_keypair();
     let seed = dk.to_bytes();
     let ek_bytes = ek.to_bytes();
@@ -287,8 +289,9 @@ fn aead_key_from_shared(ss: &[u8]) -> Result<[u8; 32], CryptoError> {
     Ok(okm)
 }
 
-/// Hybrid seal: encapsulate to ML-KEM-768 public key, AES-GCM payload.
-pub fn seal_hybrid(ek_bytes: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
+/// Legacy v2 seal, kept only to build fixtures in tests.
+#[cfg(test)]
+pub(crate) fn seal_hybrid(ek_bytes: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
     let ek_key = ml_kem::kem::Key::<ml_kem_768::EncapsulationKey>::try_from(ek_bytes)
         .map_err(|_| CryptoError::Msg("invalid ML-KEM encapsulation key bytes".into()))?;
     let ek = ml_kem_768::EncapsulationKey::new(&ek_key)
@@ -313,7 +316,7 @@ pub fn seal_hybrid(ek_bytes: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoEr
 }
 
 /// Hybrid open with ML-KEM-768 decapsulation seed (64 bytes).
-pub fn open_hybrid(dk_seed: &[u8], sealed: &Sealed) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn open_hybrid(dk_seed: &[u8], sealed: &Sealed) -> Result<Vec<u8>, CryptoError> {
     if sealed.v != CRYPTO_VERSION || sealed.algorithm != HYBRID_ALGORITHM {
         return Err(CryptoError::UnsupportedSealed);
     }
@@ -347,8 +350,9 @@ pub fn open_hybrid(dk_seed: &[u8], sealed: &Sealed) -> Result<Vec<u8>, CryptoErr
         .map_err(|_| CryptoError::Aead)
 }
 
+#[cfg(test)]
 /// Wrap bytes under classical root R (used only for PQ seed storage).
-pub fn seal_under_root(root: &[u8], plaintext: &[u8]) -> Result<RootWrapped, CryptoError> {
+pub(crate) fn seal_under_root(root: &[u8], plaintext: &[u8]) -> Result<RootWrapped, CryptoError> {
     if root.len() != ROOT_LEN {
         return Err(CryptoError::Msg("root must be 32 bytes".into()));
     }
@@ -367,7 +371,7 @@ pub fn seal_under_root(root: &[u8], plaintext: &[u8]) -> Result<RootWrapped, Cry
     })
 }
 
-pub fn open_under_root(root: &[u8], wrapped: &RootWrapped) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn open_under_root(root: &[u8], wrapped: &RootWrapped) -> Result<Vec<u8>, CryptoError> {
     if root.len() != ROOT_LEN {
         return Err(CryptoError::Msg("root must be 32 bytes".into()));
     }
@@ -387,18 +391,8 @@ pub fn open_under_root(root: &[u8], wrapped: &RootWrapped) -> Result<Vec<u8>, Cr
         .map_err(|_| CryptoError::Aead)
 }
 
-/// Convenience: seal secret for vault after unlock (hybrid via stored ek).
-pub fn seal(ek_bytes: &[u8], plaintext: &[u8]) -> Result<Sealed, CryptoError> {
-    seal_hybrid(ek_bytes, plaintext)
-}
-
-/// Convenience: open secret with PQ seed recovered via root.
-pub fn open(dk_seed: &[u8], sealed: &Sealed) -> Result<Vec<u8>, CryptoError> {
-    open_hybrid(dk_seed, sealed)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShareJson {
+pub(crate) struct ShareJson {
     pub id: u8,
     pub data: String,
 }

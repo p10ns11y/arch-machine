@@ -1,0 +1,14 @@
+{
+  "version": 4,
+  "k": 2,
+  "n": 3,
+  "drillProven": false,
+  "createdAt": "1796499957",
+  "kdf": "scrypt",
+  "sealAlgorithm": "ML-KEM-768 + AES-256-GCM via HKDF-SHA256 (hybrid PQ)",
+  "factors": [
+    "passphrase",
+    "offline",
+    "device"
+  ]
+}

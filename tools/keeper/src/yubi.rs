@@ -4,7 +4,7 @@
 //! The response only **releases a sealed share** — it never KDFs the Shamir root alone.
 
 use crate::crypto::Share;
-use crate::factors::{FactorError, SealedShareBlob};
+use crate::factors::FactorError;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -20,14 +20,14 @@ use zeroize::Zeroize;
 
 type HmacSha1 = Hmac<Sha1>;
 
-pub const YUBI_HKDF_SALT: &[u8] = b"keeper-yubi-v1";
-pub const YUBI_HKDF_INFO: &[u8] = b"share-seal-cr";
-pub const YUBI_ALGO: &str = "hmac-sha1-cr-v1";
+pub(crate) const YUBI_HKDF_SALT: &[u8] = b"keeper-yubi-v1";
+pub(crate) const YUBI_HKDF_INFO: &[u8] = b"share-seal-cr";
+pub(crate) const YUBI_ALGO: &str = "hmac-sha1-cr-v1";
 /// Default challenge-response slot (YubiKey configuration slot 2 is common for HMAC).
-pub const DEFAULT_SLOT: u8 = 2;
+pub(crate) const DEFAULT_SLOT: u8 = 2;
 
 #[derive(Debug, Error)]
-pub enum YubiError {
+pub(crate) enum YubiError {
     #[error("yubikey challenge-response failed: {0}")]
     Challenge(String),
     #[error("ykchalresp not found (install yubikey-personalization / yubikey-manager tools)")]
@@ -39,7 +39,7 @@ pub enum YubiError {
 }
 
 /// Host-side challenge-response (same path for mock and live hardware).
-pub trait YubiChallenge: Send + Sync {
+pub(crate) trait YubiChallenge: Send + Sync {
     fn slot(&self) -> u8;
     /// HMAC-SHA1 over `challenge` (typically 32–64 bytes). Returns raw digest bytes.
     fn challenge_response(&self, challenge: &[u8]) -> Result<Vec<u8>, YubiError>;
@@ -47,18 +47,15 @@ pub trait YubiChallenge: Send + Sync {
 
 /// Test/CI backend: fixed 20-byte HMAC key (same crypto as YubiKey CR slot).
 #[derive(Clone)]
-pub struct MockYubi {
+pub(crate) struct MockYubi {
     pub slot: u8,
     pub secret: [u8; 20],
 }
 
 impl MockYubi {
-    pub fn from_secret_bytes(secret: [u8; 20]) -> Self {
-        Self { slot: DEFAULT_SLOT, secret }
-    }
 
     /// Derive a stable mock secret from a passphrase-like string (tests only).
-    pub fn from_seed(seed: &str) -> Self {
+    pub(crate) fn from_seed(seed: &str) -> Self {
         let mut secret = [0u8; 20];
         let hk = Hkdf::<Sha256>::new(Some(b"keeper-mock-yubi"), seed.as_bytes());
         hk.expand(b"hmac-sha1-key", &mut secret).expect("hkdf");
@@ -83,7 +80,7 @@ impl YubiChallenge for MockYubi {
 }
 
 /// Live hardware via `ykchalresp -s <slot> -x <hex>`.
-pub struct LiveYubi {
+pub(crate) struct LiveYubi {
     pub slot: u8,
 }
 
@@ -133,20 +130,20 @@ fn which_ykchalresp() -> Option<std::path::PathBuf> {
 }
 
 /// Resolve backend: `KEEPER_YUBI_MOCK_SECRET` → mock; else live ykchalresp.
-pub fn default_backend(slot: u8) -> Result<Box<dyn YubiChallenge>, YubiError> {
+pub(crate) fn default_backend(slot: u8) -> Box<dyn YubiChallenge> {
     if let Ok(seed) = std::env::var("KEEPER_YUBI_MOCK_SECRET") {
         if !seed.is_empty() {
             let mut m = MockYubi::from_seed(&seed);
             m.slot = slot;
-            return Ok(Box::new(m));
+            return Box::new(m);
         }
     }
-    Ok(Box::new(LiveYubi { slot }))
+    Box::new(LiveYubi { slot })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct YubiShareBlob {
+pub(crate) struct YubiShareBlob {
     pub role: String,
     pub algorithm: String,
     pub slot: u8,
@@ -170,7 +167,7 @@ fn seal_key_from_response(response: &[u8], challenge: &[u8]) -> Result<[u8; 32],
 }
 
 /// Seal a Shamir share under YubiKey challenge-response material.
-pub fn seal_share_for_yubi(
+pub(crate) fn seal_share_for_yubi(
     share: &Share,
     backend: &dyn YubiChallenge,
 ) -> Result<YubiShareBlob, YubiError> {
@@ -205,7 +202,7 @@ pub fn seal_share_for_yubi(
 }
 
 /// Open Yubi share given the **same** backend response to the stored challenge.
-pub fn open_share_for_yubi(
+pub(crate) fn open_share_for_yubi(
     blob: &YubiShareBlob,
     response: &[u8],
 ) -> Result<Share, FactorError> {
@@ -247,7 +244,7 @@ pub fn open_share_for_yubi(
 }
 
 /// Run challenge against stored blob and open share (real enroll/unlock path).
-pub fn open_yubi_share_with_backend(
+pub(crate) fn open_yubi_share_with_backend(
     blob: &YubiShareBlob,
     backend: &dyn YubiChallenge,
 ) -> Result<Share, YubiError> {
@@ -258,13 +255,7 @@ pub fn open_yubi_share_with_backend(
     Ok(open_share_for_yubi(blob, &response)?)
 }
 
-/// Compatibility shim type for factors module docs.
-pub type YubiSealed = YubiShareBlob;
-
 // Re-export shape similar to SealedShareBlob for callers that only need open after response.
-pub fn yubi_blob_as_generic_note(_b: &YubiShareBlob) -> Option<&SealedShareBlob> {
-    None
-}
 
 #[cfg(test)]
 mod tests {
