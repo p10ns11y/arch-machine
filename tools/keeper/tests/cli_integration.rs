@@ -1091,6 +1091,101 @@ fn init_escrow_symlink_parent_dir_writes_resolved_path() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn init_dangling_symlink_pending_name_fails_without_half_vault() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault");
+    fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("does-not-exist"), root.join("lnk")).unwrap();
+
+    let escrow_arg = root
+        .join("lnk")
+        .join("..")
+        .join("escrow-PENDING-copy-to-usb.json");
+    let vault_pending = pending_path(&root);
+    let parent_pending = dir.path().join("escrow-PENDING-copy-to-usb.json");
+    let pass = "dangling-pending-pass-xx";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow_arg.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !init.status.success(),
+        "dangling symlink pending escrow must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        !vault_pending.exists(),
+        "dangling symlink + .. must not write vault-root PENDING"
+    );
+    assert!(
+        !parent_pending.exists(),
+        "dangling symlink + .. must not write a resolved PENDING target"
+    );
+    assert!(
+        !root.join("shares").join("passphrase.wrap.json").exists(),
+        "failed init must not leave passphrase.wrap.json"
+    );
+    assert!(
+        !root.join("meta.json").exists(),
+        "failed init must not leave meta.json"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_dangling_symlink_outside_escrow_fails_without_half_vault() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault");
+    fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("does-not-exist"), root.join("lnk")).unwrap();
+
+    let escrow_arg = root.join("lnk").join("..").join("outside-escrow.json");
+    let vault_outside = root.join("outside-escrow.json");
+    let parent_outside = dir.path().join("outside-escrow.json");
+    let pass = "dangling-outside-pass-xx";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow_arg.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !init.status.success(),
+        "dangling symlink outside escrow must fail: stdout={} stderr={}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        !vault_outside.exists() && !parent_outside.exists(),
+        "outside-escrow.json must not exist after failed init"
+    );
+    assert!(
+        !root.join("shares").join("passphrase.wrap.json").exists(),
+        "failed init must not leave passphrase.wrap.json"
+    );
+    assert!(
+        !root.join("meta.json").exists(),
+        "failed init must not leave meta.json"
+    );
+}
+
 #[test]
 fn custody_distribute_happy_path_opaque_bytes() {
     let dir = tempdir().unwrap();

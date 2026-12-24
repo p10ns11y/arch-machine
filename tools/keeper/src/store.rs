@@ -222,8 +222,8 @@ pub fn default_escrow_pending_path(root: &Path) -> PathBuf {
 }
 
 /// True when two escrow paths name the same file after symlink-aware resolution.
-pub(crate) fn same_escrow_path(left: &Path, right: &Path) -> bool {
-    resolve_escrow_path(left) == resolve_escrow_path(right)
+pub(crate) fn same_escrow_path(left: &Path, right: &Path) -> Result<bool, StoreError> {
+    Ok(resolve_escrow_path(left)? == resolve_escrow_path(right)?)
 }
 
 fn absolute_path(path: &Path) -> PathBuf {
@@ -281,25 +281,41 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 /// Resolve `path` by canonicalizing the longest existing ancestor, then
 /// rejoining missing trailing components lexically. `ParentDir` never pops
-/// `RootDir` or `Prefix`.
-fn resolve_escrow_path(path: &Path) -> PathBuf {
+/// `RootDir` or `Prefix`. An existing but unresolvable prefix (dangling
+/// symlink, loop, or inaccessible entry) is an error and is not walked past.
+fn resolve_escrow_path(path: &Path) -> Result<PathBuf, StoreError> {
     let abs = absolute_path(path);
     let mut current = abs.clone();
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        if let Ok(canon) = fs::canonicalize(&current) {
-            let mut out = canon;
-            for part in missing.iter().rev() {
-                push_lexical_component(&mut out, part);
+        match fs::canonicalize(&current) {
+            Ok(canon) => {
+                let mut out = canon;
+                for part in missing.iter().rev() {
+                    push_lexical_component(&mut out, part);
+                }
+                return Ok(out);
             }
-            return out;
+            Err(err) => match fs::symlink_metadata(&current) {
+                Ok(_) => {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "escrow path prefix {} is unresolvable (dangling symlink, symlink loop, or non-directory/inaccessible prefix): {err}",
+                            current.display()
+                        ),
+                    )));
+                }
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(meta_err) => return Err(StoreError::Io(meta_err)),
+            },
         }
         match pop_path_component(&current) {
             Some((parent, last)) => {
                 missing.push(last);
                 current = parent;
             }
-            None => return lexical_normalize(&abs),
+            None => return Ok(lexical_normalize(&abs)),
         }
     }
 }
@@ -324,13 +340,18 @@ pub(crate) fn escrow_pending_warning(root: &Path, stale: bool) -> Option<String>
 }
 
 /// Record whether a leftover vault-root PENDING file is stale after this write.
-pub(crate) fn sync_escrow_pending_stale_flag(root: &Path, escrow_path: &Path, meta: &mut Meta) {
+pub(crate) fn sync_escrow_pending_stale_flag(
+    root: &Path,
+    escrow_path: &Path,
+    meta: &mut Meta,
+) -> Result<(), StoreError> {
     let pending = default_escrow_pending_path(root);
-    if same_escrow_path(escrow_path, &pending) {
+    if same_escrow_path(escrow_path, &pending)? {
         meta.escrow_pending_stale = None;
     } else if pending.is_file() {
         meta.escrow_pending_stale = Some(true);
     }
+    Ok(())
 }
 
 /// Fail fast with a clear operator message before prompting for secrets.
@@ -361,7 +382,7 @@ pub fn write_escrow_to_path(
     s: &ShareJson,
 ) -> Result<(), StoreError> {
     let pending = default_escrow_pending_path(root);
-    if same_escrow_path(escrow_path, &pending) {
+    if same_escrow_path(escrow_path, &pending)? {
         write_escrow(&pending, s)
     } else {
         write_escrow(escrow_path, s)
