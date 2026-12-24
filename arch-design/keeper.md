@@ -265,7 +265,7 @@ tools/keeper/
 ## 7. Invariants (bind agents)
 
 1. **Confirmation ≠ root KDF**  
-2. **k floor = DEFAULT_K (2)** even if disk says lower   
+2. **k floor = DEFAULT_K (2)** even if disk says lower
 3. **Public ISP IP / GeoIP weight = 0**  
 4. **Healthy requires proven no-passphrase drill**  
 5. **No secrets on argv** in happy-path operator docs  

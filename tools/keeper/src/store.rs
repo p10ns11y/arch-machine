@@ -33,6 +33,10 @@ pub struct Meta {
     pub factors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_drill_at: Option<String>,
+    /// Set when a re-split wrote a distinct `--escrow` while a vault-root
+    /// PENDING file was already on disk. The leftover file is not rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_pending_stale: Option<bool>,
 }
 
 pub struct Paths {
@@ -217,52 +221,115 @@ pub fn default_escrow_pending_path(root: &Path) -> PathBuf {
     root.join("escrow-PENDING-copy-to-usb.json")
 }
 
-/// True when two escrow paths name the same file after lexical cleanup.
-/// Canonicalize when both exist so `./vault/escrow.json` matches `vault/escrow.json`.
-pub fn same_escrow_path(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => lexical_abs(left) == lexical_abs(right),
-    }
+/// True when two escrow paths name the same file after symlink-aware resolution.
+pub(crate) fn same_escrow_path(left: &Path, right: &Path) -> bool {
+    resolve_escrow_path(left) == resolve_escrow_path(right)
 }
 
-fn lexical_abs(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
         match std::env::current_dir() {
             Ok(cwd) => cwd.join(path),
             Err(_) => path.to_path_buf(),
         }
-    };
-    let mut out = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            std::path::Component::RootDir => out.push(component.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
+    }
+}
+
+fn pop_path_component(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let mut comps: Vec<_> = path.components().collect();
+    let last = comps.pop()?;
+    if matches!(
+        last,
+        std::path::Component::RootDir | std::path::Component::Prefix(_)
+    ) {
+        return None;
+    }
+    let mut parent = PathBuf::new();
+    for component in comps {
+        parent.push(component.as_os_str());
+    }
+    Some((parent, last.as_os_str().to_os_string()))
+}
+
+fn push_lexical_component(out: &mut PathBuf, part: &std::ffi::OsStr) {
+    if part == "." {
+        return;
+    }
+    if part == ".." {
+        match out.components().next_back() {
+            Some(std::path::Component::Normal(_))
+            | Some(std::path::Component::CurDir)
+            | Some(std::path::Component::ParentDir) => {
                 let _ = out.pop();
             }
-            std::path::Component::Normal(part) => out.push(part),
+            Some(std::path::Component::RootDir) | Some(std::path::Component::Prefix(_)) | None => {}
         }
+        return;
+    }
+    out.push(part);
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        push_lexical_component(&mut out, component.as_os_str());
     }
     out
 }
 
+/// Resolve `path` by canonicalizing the longest existing ancestor, then
+/// rejoining missing trailing components lexically. `ParentDir` never pops
+/// `RootDir` or `Prefix`.
+fn resolve_escrow_path(path: &Path) -> PathBuf {
+    let abs = absolute_path(path);
+    let mut current = abs.clone();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&current) {
+            let mut out = canon;
+            for part in missing.iter().rev() {
+                push_lexical_component(&mut out, part);
+            }
+            return out;
+        }
+        match pop_path_component(&current) {
+            Some((parent, last)) => {
+                missing.push(last);
+                current = parent;
+            }
+            None => return lexical_normalize(&abs),
+        }
+    }
+}
+
 /// Warning when the vault-root PENDING staging file is still on disk.
-pub fn escrow_pending_warning(root: &Path) -> Option<String> {
+pub(crate) fn escrow_pending_warning(root: &Path, stale: bool) -> Option<String> {
     let pending = default_escrow_pending_path(root);
-    if pending.is_file() {
+    if !pending.is_file() {
+        return None;
+    }
+    if stale {
         Some(format!(
-            "{} still sits inside the vault root and co-locates the offline share with the device share under k=2; move it to offline custody and remove the vault-root copy once copied",
+            "{} is stale and unusable after a re-split — do not move it offline; copy your current --escrow file to offline custody and remove this vault-root copy",
             pending.display()
         ))
     } else {
-        None
+        Some(format!(
+            "{} sits inside the vault root and co-locates the offline share with the device share under k=2; confirm it works with keeper recover (never move a stale copy offline after a re-split), copy your current --escrow file to offline custody, then remove the vault-root copy",
+            pending.display()
+        ))
+    }
+}
+
+/// Record whether a leftover vault-root PENDING file is stale after this write.
+pub(crate) fn sync_escrow_pending_stale_flag(root: &Path, escrow_path: &Path, meta: &mut Meta) {
+    let pending = default_escrow_pending_path(root);
+    if same_escrow_path(escrow_path, &pending) {
+        meta.escrow_pending_stale = None;
+    } else if pending.is_file() {
+        meta.escrow_pending_stale = Some(true);
     }
 }
 
@@ -288,7 +355,7 @@ pub fn write_escrow(path: &Path, s: &ShareJson) -> Result<(), StoreError> {
 /// `<vault-root>/escrow-PENDING-copy-to-usb.json`. Equivalent spellings of the
 /// default staging path write that staging file once. Existing vault-root
 /// PENDING files are left in place.
-pub fn write_escrow_with_pending_mirror(
+pub fn write_escrow_to_path(
     root: &Path,
     escrow_path: &Path,
     s: &ShareJson,

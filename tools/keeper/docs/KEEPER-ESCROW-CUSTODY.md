@@ -34,7 +34,7 @@ Passphrase file stays **only** on machines the operator chooses for daily unlock
 
 An explicit `--escrow` path outside the vault root writes **only** that file. It does **not** also write a plaintext `PENDING` copy under `<vault-root>/`. `keeper loop` without `--escrow` still writes `escrow-PENDING-copy-to-usb.json` under the vault root.
 
-If a legacy `<vault-root>/escrow-PENDING-copy-to-usb.json` is still on disk, `keeper status` warns: that file co-locates the offline share with the device share under `k=2`. Copy it to offline custody, then remove the vault-root file. Keeper does **not** delete that file on its own.
+If a legacy `<vault-root>/escrow-PENDING-copy-to-usb.json` is still on disk, `keeper status` warns. When that file is still the current offline share, it co-locates the offline share with the device share under `k=2`: confirm it works with `keeper recover`, copy your current `--escrow` file to offline custody, then remove the vault-root copy. After `passwd-reset`, `rebind`, or `enroll-yubikey` writes a distinct `--escrow` path, a leftover vault-root PENDING file is stale and unusable — do **not** move it offline; copy your current `--escrow` file to offline custody and remove the vault-root copy. Keeper does **not** rewrite or delete that leftover file.
 
 ## CLI: `keeper custody distribute`
 
@@ -77,7 +77,7 @@ After `rebind` / `enroll-yubikey` / `passwd-reset`, escrow is rewritten — **re
 
 ## Ops checklist (when a vault changes)
 
-1. Update PENDING + `~/keeper-escrow/keeper-escrow.json` on owner.
+1. Update the distinct offline escrow file such as `~/keeper-escrow/keeper-escrow.json` on owner. Do not archive a stale vault-root `PENDING` file.
 2. `keeper custody distribute` to each holder in the row above.
 3. Confirm holders list in this file (date + who got a copy).
 4. Do **not** echo escrow JSON or passphrase into chat / public git.

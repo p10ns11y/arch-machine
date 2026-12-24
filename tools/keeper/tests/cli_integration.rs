@@ -803,6 +803,294 @@ fn status_warns_when_legacy_pending_file_exists() {
     assert!(!stderr2.contains("co-locates the offline share"));
 }
 
+fn plant_legacy_pending(escrow: &std::path::Path, pending: &std::path::Path) -> Vec<u8> {
+    fs::copy(escrow, pending).unwrap();
+    fs::read(pending).unwrap()
+}
+
+fn assert_stale_pending_status(root: &std::path::Path, pending: &std::path::Path) {
+    let (st, body) = status_json(root);
+    assert_eq!(body["escrowDefaultExists"].as_bool(), Some(true));
+    let warnings = body["warnings"].as_array().expect("stale warnings");
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.contains("stale and unusable after a re-split"),
+        "json warning: {warning}"
+    );
+    assert!(
+        warning.contains("do not move it offline"),
+        "json warning: {warning}"
+    );
+    let stderr = String::from_utf8_lossy(&st.stderr);
+    assert!(
+        stderr.contains("stale and unusable after a re-split"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("do not move it offline"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        pending.is_file(),
+        "stale PENDING must stay on disk until the operator removes it"
+    );
+}
+
+fn assert_meta_pending_stale(root: &std::path::Path) {
+    let raw = fs::read_to_string(root.join("meta.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(meta["escrowPendingStale"].as_bool(), Some(true));
+}
+
+#[test]
+fn passwd_reset_distinct_escrow_marks_legacy_pending_stale() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-reset-stale");
+    let escrow = dir.path().join("external-reset-stale.json");
+    let pending = pending_path(&root);
+    let pass = "reset-stale-pass-xx";
+    let new_pass = "reset-stale-pass-yy";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let legacy_bytes = plant_legacy_pending(&escrow, &pending);
+
+    let reset = bin()
+        .env("KEEPER_NEW_PASSPHRASE", new_pass)
+        .args([
+            "passwd-reset",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reset.status.success(),
+        "passwd-reset: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert_eq!(
+        fs::read(&pending).unwrap(),
+        legacy_bytes,
+        "passwd-reset must not overwrite or delete a leftover PENDING file"
+    );
+    assert_meta_pending_stale(&root);
+    assert_stale_pending_status(&root, &pending);
+
+    let stale_recover = bin()
+        .args([
+            "recover",
+            "--escrow",
+            pending.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !stale_recover.status.success(),
+        "stale PENDING must not recover after re-split"
+    );
+    let stale_err = String::from_utf8_lossy(&stale_recover.stderr);
+    assert!(
+        stale_err.contains("aead failure"),
+        "stale recover stderr: {stale_err}"
+    );
+
+    let rec = bin()
+        .args([
+            "recover",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec.status.success(),
+        "recover current escrow: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+}
+
+#[test]
+fn rebind_distinct_escrow_marks_legacy_pending_stale() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-rebind-stale");
+    let escrow = dir.path().join("external-rebind-stale.json");
+    let pending = pending_path(&root);
+    let pass = "rebind-stale-pass-xx";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let legacy_bytes = plant_legacy_pending(&escrow, &pending);
+
+    let rb = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "rebind",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rb.status.success(),
+        "rebind: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    assert_eq!(
+        fs::read(&pending).unwrap(),
+        legacy_bytes,
+        "rebind must not overwrite or delete a leftover PENDING file"
+    );
+    assert_meta_pending_stale(&root);
+    assert_stale_pending_status(&root, &pending);
+}
+
+#[test]
+fn status_quiet_after_stale_pending_removed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-stale-removed");
+    let escrow = dir.path().join("external-stale-removed.json");
+    let pending = pending_path(&root);
+    let pass = "stale-removed-pass-xx";
+    let new_pass = "stale-removed-pass-yy";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    plant_legacy_pending(&escrow, &pending);
+
+    let reset = bin()
+        .env("KEEPER_NEW_PASSPHRASE", new_pass)
+        .args([
+            "passwd-reset",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reset.status.success(),
+        "passwd-reset: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert_stale_pending_status(&root, &pending);
+
+    fs::remove_file(&pending).unwrap();
+    let (st, body) = status_json(&root);
+    assert_eq!(body["escrowDefaultExists"].as_bool(), Some(false));
+    assert!(body.get("warnings").is_none());
+    let stderr = String::from_utf8_lossy(&st.stderr);
+    assert!(
+        !stderr.contains("stale and unusable after a re-split"),
+        "status must stay quiet after PENDING is removed: {stderr}"
+    );
+    assert!(
+        !stderr.contains("co-locates the offline share"),
+        "status must stay quiet after PENDING is removed: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_escrow_symlink_parent_dir_writes_resolved_path() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault");
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, root.join("lnk")).unwrap();
+
+    let escrow_arg = root
+        .join("lnk")
+        .join("..")
+        .join("escrow-PENDING-copy-to-usb.json");
+    let resolved = dir.path().join("escrow-PENDING-copy-to-usb.json");
+    let vault_pending = pending_path(&root);
+    let pass = "symlink-escrow-pass-xx";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow_arg.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init symlink escrow: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        resolved.is_file(),
+        "requested escrow must land at parent-of-elsewhere: {}",
+        resolved.display()
+    );
+    assert!(
+        !vault_pending.exists(),
+        "symlink + .. must not write vault-root PENDING"
+    );
+
+    let rec = bin()
+        .args([
+            "recover",
+            "--escrow",
+            resolved.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec.status.success(),
+        "recover resolved escrow: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+}
+
 #[test]
 fn custody_distribute_happy_path_opaque_bytes() {
     let dir = tempdir().unwrap();
