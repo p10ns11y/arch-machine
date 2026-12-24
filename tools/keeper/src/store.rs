@@ -33,6 +33,10 @@ pub(crate) struct Meta {
     pub factors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_drill_at: Option<String>,
+    /// Set when a re-split wrote a distinct `--escrow` while a vault-root
+    /// PENDING file was already on disk. The leftover file is not rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_pending_stale: Option<bool>,
 }
 
 pub(crate) struct Paths {
@@ -229,6 +233,139 @@ pub(crate) fn default_escrow_pending_path(root: &Path) -> PathBuf {
     root.join("escrow-PENDING-copy-to-usb.json")
 }
 
+/// True when two escrow paths name the same file after symlink-aware resolution.
+pub(crate) fn same_escrow_path(left: &Path, right: &Path) -> Result<bool, StoreError> {
+    Ok(resolve_escrow_path(left)? == resolve_escrow_path(right)?)
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+}
+
+fn pop_path_component(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let mut comps: Vec<_> = path.components().collect();
+    let last = comps.pop()?;
+    if matches!(
+        last,
+        std::path::Component::RootDir | std::path::Component::Prefix(_)
+    ) {
+        return None;
+    }
+    let mut parent = PathBuf::new();
+    for component in comps {
+        parent.push(component.as_os_str());
+    }
+    Some((parent, last.as_os_str().to_os_string()))
+}
+
+fn push_lexical_component(out: &mut PathBuf, part: &std::ffi::OsStr) {
+    if part == "." {
+        return;
+    }
+    if part == ".." {
+        match out.components().next_back() {
+            Some(std::path::Component::Normal(_))
+            | Some(std::path::Component::CurDir)
+            | Some(std::path::Component::ParentDir) => {
+                let _ = out.pop();
+            }
+            Some(std::path::Component::RootDir) | Some(std::path::Component::Prefix(_)) | None => {}
+        }
+        return;
+    }
+    out.push(part);
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        push_lexical_component(&mut out, component.as_os_str());
+    }
+    out
+}
+
+/// Resolve `path` by canonicalizing the longest existing ancestor, then
+/// rejoining missing trailing components lexically. `ParentDir` never pops
+/// `RootDir` or `Prefix`. An existing but unresolvable prefix (dangling
+/// symlink, loop, or inaccessible entry) is an error and is not walked past.
+fn resolve_escrow_path(path: &Path) -> Result<PathBuf, StoreError> {
+    let abs = absolute_path(path);
+    let mut current = abs.clone();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(canon) => {
+                let mut out = canon;
+                for part in missing.iter().rev() {
+                    push_lexical_component(&mut out, part);
+                }
+                return Ok(out);
+            }
+            Err(err) => match fs::symlink_metadata(&current) {
+                Ok(_) => {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "escrow path prefix {} is unresolvable (dangling symlink, symlink loop, or non-directory/inaccessible prefix): {err}",
+                            current.display()
+                        ),
+                    )));
+                }
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(meta_err) => return Err(StoreError::Io(meta_err)),
+            },
+        }
+        match pop_path_component(&current) {
+            Some((parent, last)) => {
+                missing.push(last);
+                current = parent;
+            }
+            None => return Ok(lexical_normalize(&abs)),
+        }
+    }
+}
+
+/// Warning when the vault-root PENDING staging file is still on disk.
+pub(crate) fn escrow_pending_warning(root: &Path, stale: bool) -> Option<String> {
+    let pending = default_escrow_pending_path(root);
+    if !pending.is_file() {
+        return None;
+    }
+    if stale {
+        Some(format!(
+            "{} is stale and unusable after a re-split — do not move it offline; copy your current --escrow file to offline custody and remove this vault-root copy",
+            pending.display()
+        ))
+    } else {
+        Some(format!(
+            "{} sits inside the vault root and co-locates the offline share with the device share under k=2; confirm it works with keeper recover (never move a stale copy offline after a re-split), copy your current --escrow file to offline custody, then remove the vault-root copy",
+            pending.display()
+        ))
+    }
+}
+
+/// Record whether a leftover vault-root PENDING file is stale after this write.
+pub(crate) fn sync_escrow_pending_stale_flag(
+    root: &Path,
+    escrow_path: &Path,
+    meta: &mut Meta,
+) -> Result<(), StoreError> {
+    let pending = default_escrow_pending_path(root);
+    if same_escrow_path(escrow_path, &pending)? {
+        meta.escrow_pending_stale = None;
+    } else if pending.is_file() {
+        meta.escrow_pending_stale = Some(true);
+    }
+    Ok(())
+}
+
 /// Fail fast with a clear operator message before prompting for secrets.
 pub(crate) fn require_escrow_exists(path: &Path) -> Result<(), StoreError> {
     if path.is_file() {
@@ -245,18 +382,23 @@ pub(crate) fn write_escrow(path: &Path, s: &ShareJson) -> Result<(), StoreError>
     write_json(path, s)
 }
 
-/// Write escrow to the operator path and mirror to the vault-root PENDING staging file.
-pub(crate) fn write_escrow_with_pending_mirror(
+/// Write the offline share to the operator escrow path only.
+///
+/// A distinct `--escrow` path does not also write
+/// `<vault-root>/escrow-PENDING-copy-to-usb.json`. Equivalent spellings of the
+/// default staging path write that staging file once. Existing vault-root
+/// PENDING files are left in place.
+pub(crate) fn write_escrow_to_path(
     root: &Path,
     escrow_path: &Path,
     s: &ShareJson,
 ) -> Result<(), StoreError> {
-    write_escrow(escrow_path, s)?;
     let pending = default_escrow_pending_path(root);
-    if pending != escrow_path {
-        write_escrow(&pending, s)?;
+    if same_escrow_path(escrow_path, &pending)? {
+        write_escrow(&pending, s)
+    } else {
+        write_escrow(escrow_path, s)
     }
-    Ok(())
 }
 
 #[cfg(test)]

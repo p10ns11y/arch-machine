@@ -198,6 +198,8 @@ Full guide (routing + **Neovim ACP**): [docs/groxy.md](docs/groxy.md).
 
 [keeper](tools/keeper/README.md) stores a few high-value secrets (MFA packs, break-glass tokens), not everyday site keys.
 
+Design: [keeper.md](https://github.com/p10ns11y/arch-machine/blob/234a7959725f5cb9fca629ee6231808368704923/arch-design/keeper.md)
+
 Commands: `init`, `put` / `get` (passphrase + device), `put-escrow` / `get-escrow` / `recover` (offline + device), `rebind` on a new machine, optional `enroll-yubikey` then `get --yubi` with a second factor, and `yubi-probe` (must reject a solo YubiKey).
 
 Seal today: ML-KEM-768 alone, then HKDF-SHA256, then AES-256-GCM, with no context binding. A hybrid X-Wing seal is planned until the keeper pqseal PR merges.
