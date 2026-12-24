@@ -237,6 +237,9 @@ pub fn run_onboard(
         "  status healthy={} drillProven={} reason={}",
         st.healthy, st.drill_proven, st.reason
     ))?;
+    for warning in &st.warnings {
+        io.print_line(&format!("  warning: {warning}"))?;
+    }
     if !st.healthy {
         return Err("expected healthy after drill".into());
     }
@@ -329,7 +332,7 @@ pub fn run_loop(
             "help" | "?" => loop_help(io)?,
             "status" => {
                 let st = status(&root).map_err(|e| e.to_string())?;
-                let body = serde_json::to_string_pretty(&json!({
+                let mut body_value = json!({
                     "exists": st.exists,
                     "healthy": st.healthy,
                     "drillProven": st.drill_proven,
@@ -343,9 +346,17 @@ pub fn run_loop(
                     "escrowDefaultPath": st.escrow_default_path,
                     "escrowDefaultExists": st.escrow_default_exists,
                     "note": "healthy only means recover drill worked once — not an open session",
-                }))
-                .map_err(|e| e.to_string())?;
+                });
+                if !st.warnings.is_empty() {
+                    if let Some(obj) = body_value.as_object_mut() {
+                        obj.insert("warnings".into(), json!(st.warnings));
+                    }
+                }
+                let body = serde_json::to_string_pretty(&body_value).map_err(|e| e.to_string())?;
                 io.print_line(&body)?;
+                for warning in &st.warnings {
+                    io.print_line(&format!("warning: {warning}"))?;
+                }
             }
             "list" | "ls" => {
                 let names = list_secret_names(&root).map_err(|e| e.to_string())?;
@@ -662,6 +673,10 @@ mod tests {
         run_loop(&mut io, root.clone(), Some(escrow.clone())).unwrap();
         assert_eq!(get_secret(&root, "loop-pass-xx", "y").unwrap(), "two");
         assert!(io.output.iter().any(|l| l.contains("\"healthy\"")));
+        assert!(
+            !io.output.iter().any(|l| l.contains("\"warnings\"")),
+            "loop status JSON must omit warnings when empty"
+        );
         assert!(io.output.iter().any(|l| l.trim() == "one")); // get-escrow printed secret
         assert!(io.output.iter().any(|l| l == "x" || l.contains("x")));
     }

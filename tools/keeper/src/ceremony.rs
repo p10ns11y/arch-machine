@@ -24,11 +24,12 @@ use crate::factors::{
 };
 // Yubi enroll uses seal_share_for_device + machine_fingerprint above.
 use crate::store::{
-    ensure_root, read_canary, read_device_blob, read_meta, read_passphrase_wrap, read_pq_dk_wrap,
-    read_pq_ek, read_secret, read_yubi_blob, write_canary, write_device_blob,
-    write_escrow_with_pending_mirror,
+    default_escrow_pending_path, ensure_root, escrow_pending_warning, read_canary, read_device_blob,
+    read_meta, read_passphrase_wrap, read_pq_dk_wrap, read_pq_ek, read_secret, read_yubi_blob,
+    same_escrow_path, sync_escrow_pending_stale_flag, write_canary, write_device_blob,
+    write_escrow_to_path,
     write_meta, write_passphrase_wrap, write_pq_dk_wrap, write_pq_ek, write_secret, write_yubi_blob,
-    yubi_blob_exists, Meta, StoreError, default_escrow_pending_path,
+    yubi_blob_exists, Meta, StoreError,
 };
 use crate::yubi::{open_yubi_share_with_backend, seal_share_for_yubi, YubiChallenge, YubiError};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -109,6 +110,9 @@ pub struct Status {
     pub escrow_default_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escrow_default_exists: Option<bool>,
+    /// Additive operator warnings (omitted when empty).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +167,7 @@ pub fn init_vault_with_fingerprint(
     if root.join("meta.json").exists() {
         return Err(CeremonyError::Msg("init: vault already exists at root".into()));
     }
+    same_escrow_path(escrow_path, &default_escrow_pending_path(root))?;
     ensure_root(root)?;
 
     let r = generate_root();
@@ -173,7 +178,7 @@ pub fn init_vault_with_fingerprint(
 
     let wrap = wrap_with_passphrase(&pass_share.data, pass_share.id, passphrase)?;
     write_passphrase_wrap(root, &wrap)?;
-    write_escrow_with_pending_mirror(root, escrow_path, &ShareJson::from(offline_share))?;
+    write_escrow_to_path(root, escrow_path, &ShareJson::from(offline_share))?;
 
     let live;
     let fp: &[u8] = if let Some(f) = device_fingerprint {
@@ -192,7 +197,7 @@ pub fn init_vault_with_fingerprint(
     let canary = seal_hybrid(&pq_ek, CANARY_PLAINTEXT.as_bytes())?;
     write_canary(root, &canary)?;
 
-    let meta = Meta {
+    let mut meta = Meta {
         version: META_VERSION,
         k,
         n,
@@ -206,7 +211,9 @@ pub fn init_vault_with_fingerprint(
             "device".into(),
         ],
         last_drill_at: None,
+        escrow_pending_stale: None,
     };
+    sync_escrow_pending_stale_flag(root, escrow_path, &mut meta)?;
     write_meta(root, &meta)?;
 
     Ok(InitResult {
@@ -356,8 +363,9 @@ pub fn enroll_yubikey(
     let yubi_share = &shares[3];
 
     let wrap = wrap_with_passphrase(&pass_share.data, pass_share.id, passphrase)?;
+    same_escrow_path(escrow_path, &default_escrow_pending_path(root))?;
     write_passphrase_wrap(root, &wrap)?;
-    write_escrow_with_pending_mirror(root, escrow_path, &ShareJson::from(offline_share))?;
+    write_escrow_to_path(root, escrow_path, &ShareJson::from(offline_share))?;
 
     let fp = machine_fingerprint();
     let dev_blob = seal_share_for_device(device_share, &fp)?;
@@ -381,6 +389,7 @@ pub fn enroll_yubikey(
     // Re-split invalidates offline escrow and factor bindings — require a fresh drill.
     meta.drill_proven = false;
     meta.last_drill_at = None;
+    sync_escrow_pending_stale_flag(root, escrow_path, &mut meta)?;
     write_meta(root, &meta)?;
 
     Ok(EnrollYubiResult {
@@ -600,14 +609,16 @@ pub fn reset_passphrase_with_escrow(
     let offline_share = &shares[1];
     let device_share = &shares[2];
     let wrap = wrap_with_passphrase(&pass_share.data, pass_share.id, new_passphrase)?;
+    same_escrow_path(escrow_path, &default_escrow_pending_path(root))?;
     write_passphrase_wrap(root, &wrap)?;
-    write_escrow_with_pending_mirror(root, escrow_path, &ShareJson::from(offline_share))?;
+    write_escrow_to_path(root, escrow_path, &ShareJson::from(offline_share))?;
     let fp = machine_fingerprint();
     let dev_blob = seal_share_for_device(device_share, &fp)?;
     write_device_blob(root, &dev_blob)?;
     let mut meta = meta;
     meta.drill_proven = false;
     meta.last_drill_at = None;
+    sync_escrow_pending_stale_flag(root, escrow_path, &mut meta)?;
     write_meta(root, &meta)?;
     let _ = unlock_daily(root, new_passphrase)?;
     Ok(PassphraseChangeResult {
@@ -670,25 +681,33 @@ pub fn try_unlock_yubi_only(
     reconstruct_root(root, &[Confirmation::YubiKey { response }], None)
 }
 
+fn status_warnings(root: &Path, stale: bool) -> Vec<String> {
+    escrow_pending_warning(root, stale).into_iter().collect()
+}
+
 pub fn status(root: &Path) -> Result<Status, CeremonyError> {
     match read_meta(root)? {
-        None => Ok(Status {
-            exists: false,
-            healthy: false,
-            drill_proven: false,
-            k: None,
-            n: None,
-            created_at: None,
-            seal_algorithm: None,
-            factors: None,
-            model: None,
-            reason: "no vault".into(),
-            remember: None,
-            store_offline: None,
-            free: None,
-            escrow_default_path: Some(default_escrow_pending_path(root).display().to_string()),
-            escrow_default_exists: Some(false),
-        }),
+        None => {
+            let pending = default_escrow_pending_path(root);
+            Ok(Status {
+                exists: false,
+                healthy: false,
+                drill_proven: false,
+                k: None,
+                n: None,
+                created_at: None,
+                seal_algorithm: None,
+                factors: None,
+                model: None,
+                reason: "no vault".into(),
+                remember: None,
+                store_offline: None,
+                free: None,
+                escrow_default_path: Some(pending.display().to_string()),
+                escrow_default_exists: Some(pending.is_file()),
+                warnings: status_warnings(root, false),
+            })
+        }
         Some(meta) => {
             let pending = default_escrow_pending_path(root);
             let yubi = yubi_blob_exists(root)
@@ -722,6 +741,7 @@ pub fn status(root: &Path) -> Result<Status, CeremonyError> {
                 }),
                 escrow_default_path: Some(pending.display().to_string()),
                 escrow_default_exists: Some(pending.is_file()),
+                warnings: status_warnings(root, meta.escrow_pending_stale == Some(true)),
             })
         }
     }
@@ -812,8 +832,9 @@ pub fn rebind_device(
     let device_share = &shares[2];
 
     let wrap = wrap_with_passphrase(&pass_share.data, pass_share.id, passphrase)?;
+    same_escrow_path(escrow_path, &default_escrow_pending_path(root))?;
     write_passphrase_wrap(root, &wrap)?;
-    write_escrow_with_pending_mirror(root, escrow_path, &ShareJson::from(offline_share))?;
+    write_escrow_to_path(root, escrow_path, &ShareJson::from(offline_share))?;
 
     let live;
     let fp: &[u8] = if let Some(f) = new_fingerprint {
@@ -851,6 +872,7 @@ pub fn rebind_device(
             "device".into(),
         ];
     }
+    sync_escrow_pending_stale_flag(root, escrow_path, &mut meta)?;
     write_meta(root, &meta)?;
 
     Ok(RebindResult {
@@ -1069,6 +1091,31 @@ mod tests {
         );
         assert_eq!(st.model, Some("any-2-of-4-strong-yubi"));
         assert_eq!(st.n, Some(4));
+    }
+
+    #[test]
+    fn enroll_yubikey_marks_leftover_pending_stale() {
+        use crate::store::{default_escrow_pending_path, read_meta};
+        use crate::yubi::MockYubi;
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let escrow = dir.path().join("off.json");
+        let pending = default_escrow_pending_path(&root);
+        let pass = "enroll-stale-pass-xx";
+        init_vault(&root, pass, &escrow).unwrap();
+        std::fs::copy(&escrow, &pending).unwrap();
+        let leftover = std::fs::read(&pending).unwrap();
+
+        let y = MockYubi::from_seed("enroll-stale-seed");
+        enroll_yubikey(&root, pass, &escrow, &y).unwrap();
+
+        assert_eq!(
+            std::fs::read(&pending).unwrap(),
+            leftover,
+            "enroll must not rewrite a leftover PENDING file"
+        );
+        let meta = read_meta(&root).unwrap().expect("meta");
+        assert_eq!(meta.escrow_pending_stale, Some(true));
     }
 
     #[test]
