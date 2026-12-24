@@ -6,7 +6,7 @@
 
 1. **Any 2 of 3** — passphrase / offline escrow / device.
 2. Escrow must not live only next to the only vault that needs it.
-3. **USB PENDING** stays the operator offline copy (`escrow-PENDING-copy-to-usb.json` habit).
+3. **USB PENDING** stays the operator offline copy (`escrow-PENDING-copy-to-usb.json` habit) when `keeper loop` uses that default staging path.
 4. **Mesh peers** may hold each other's escrow so one saves the other — this map says who.
 5. **Never** ship `KEEPER_PASSPHRASE` / passphrase file on the same path/channel as escrow.
 6. Host aliases on any public surface: `laptop-1`, `laptop-2`, `mac-mini`, `grok-bot`.
@@ -31,6 +31,10 @@ Owner keeps:
 ```
 
 Passphrase file stays **only** on machines the operator chooses for daily unlock — never in `peers/`.
+
+An explicit `--escrow` path outside the vault root writes **only** that file. It does **not** also write a plaintext `PENDING` copy under `<vault-root>/`. `keeper loop` without `--escrow` still writes `escrow-PENDING-copy-to-usb.json` under the vault root.
+
+If a legacy `<vault-root>/escrow-PENDING-copy-to-usb.json` is still on disk, `keeper status` warns: that file co-locates the offline share with the device share under `k=2`. Copy it to offline custody, then remove the vault-root file. Keeper does **not** delete that file on its own.
 
 ## CLI: `keeper custody distribute`
 

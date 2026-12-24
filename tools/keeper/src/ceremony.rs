@@ -28,7 +28,7 @@ use crate::store::{
     read_pq_ek, read_secret, read_yubi_blob, write_canary, write_device_blob,
     write_escrow_with_pending_mirror,
     write_meta, write_passphrase_wrap, write_pq_dk_wrap, write_pq_ek, write_secret, write_yubi_blob,
-    yubi_blob_exists, Meta, StoreError, default_escrow_pending_path,
+    yubi_blob_exists, Meta, StoreError, default_escrow_pending_path, escrow_pending_warning,
 };
 use crate::yubi::{open_yubi_share_with_backend, seal_share_for_yubi, YubiChallenge, YubiError};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -109,6 +109,9 @@ pub struct Status {
     pub escrow_default_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escrow_default_exists: Option<bool>,
+    /// Additive operator warnings (omitted when empty).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -670,25 +673,33 @@ pub fn try_unlock_yubi_only(
     reconstruct_root(root, &[Confirmation::YubiKey { response }], None)
 }
 
+fn status_warnings(root: &Path) -> Vec<String> {
+    escrow_pending_warning(root).into_iter().collect()
+}
+
 pub fn status(root: &Path) -> Result<Status, CeremonyError> {
     match read_meta(root)? {
-        None => Ok(Status {
-            exists: false,
-            healthy: false,
-            drill_proven: false,
-            k: None,
-            n: None,
-            created_at: None,
-            seal_algorithm: None,
-            factors: None,
-            model: None,
-            reason: "no vault".into(),
-            remember: None,
-            store_offline: None,
-            free: None,
-            escrow_default_path: Some(default_escrow_pending_path(root).display().to_string()),
-            escrow_default_exists: Some(false),
-        }),
+        None => {
+            let pending = default_escrow_pending_path(root);
+            Ok(Status {
+                exists: false,
+                healthy: false,
+                drill_proven: false,
+                k: None,
+                n: None,
+                created_at: None,
+                seal_algorithm: None,
+                factors: None,
+                model: None,
+                reason: "no vault".into(),
+                remember: None,
+                store_offline: None,
+                free: None,
+                escrow_default_path: Some(pending.display().to_string()),
+                escrow_default_exists: Some(pending.is_file()),
+                warnings: status_warnings(root),
+            })
+        }
         Some(meta) => {
             let pending = default_escrow_pending_path(root);
             let yubi = yubi_blob_exists(root)
@@ -722,6 +733,7 @@ pub fn status(root: &Path) -> Result<Status, CeremonyError> {
                 }),
                 escrow_default_path: Some(pending.display().to_string()),
                 escrow_default_exists: Some(pending.is_file()),
+                warnings: status_warnings(root),
             })
         }
     }

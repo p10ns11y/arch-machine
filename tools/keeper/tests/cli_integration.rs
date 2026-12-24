@@ -518,12 +518,30 @@ fn cli_put_escrow_missing_escrow_fails_before_secret() {
     );
 }
 
+fn pending_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("escrow-PENDING-copy-to-usb.json")
+}
+
+fn status_json(root: &std::path::Path) -> (std::process::Output, serde_json::Value) {
+    let st = bin()
+        .args(["status", "--root", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !st.stdout.is_empty(),
+        "status stdout: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&st.stdout).expect("status json");
+    (st, body)
+}
+
 #[test]
-fn init_mirrors_escrow_to_pending_path() {
+fn init_distinct_escrow_does_not_write_vault_pending() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("vault-pending");
     let escrow = dir.path().join("external-escrow.json");
-    let pending = root.join("escrow-PENDING-copy-to-usb.json");
+    let pending = pending_path(&root);
     let pass = "pending-mirror-pass-xx";
 
     let init = bin()
@@ -539,23 +557,250 @@ fn init_mirrors_escrow_to_pending_path() {
         .unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     assert!(escrow.is_file(), "primary escrow should exist");
-    assert!(pending.is_file(), "PENDING mirror should exist after init");
-
-    let st = bin()
-        .args(["status", "--root", root.to_str().unwrap()])
-        .output()
-        .unwrap();
     assert!(
-        !st.stdout.is_empty(),
-        "status stdout: {}",
-        String::from_utf8_lossy(&st.stderr)
+        !pending.exists(),
+        "distinct --escrow must not create vault-root PENDING"
     );
-    let body: serde_json::Value = serde_json::from_slice(&st.stdout).expect("status json");
+
+    let (st, body) = status_json(&root);
     assert_eq!(
         body["escrowDefaultPath"].as_str().unwrap(),
         pending.to_str().unwrap()
     );
+    assert_eq!(body["escrowDefaultExists"].as_bool(), Some(false));
+    assert!(body.get("warnings").is_none());
+    let stderr = String::from_utf8_lossy(&st.stderr);
+    assert!(
+        !stderr.contains("co-locates the offline share"),
+        "status must stay quiet when PENDING is absent: {stderr}"
+    );
+
+    let rec = bin()
+        .args([
+            "recover",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec.status.success(),
+        "recover: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+}
+
+#[test]
+fn init_default_pending_path_still_writes_staging_file() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-default-pending");
+    fs::create_dir_all(&root).unwrap();
+    let pending = pending_path(&root);
+    let dotted = root.join(".").join("escrow-PENDING-copy-to-usb.json");
+    let pass = "default-pending-pass-xx";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            dotted.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        pending.is_file(),
+        "default staging path must still be written"
+    );
+
+    let (st, body) = status_json(&root);
     assert_eq!(body["escrowDefaultExists"].as_bool(), Some(true));
+    let warnings = body["warnings"].as_array().expect("warnings array");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0]
+        .as_str()
+        .unwrap()
+        .contains("co-locates the offline share"));
+    let stderr = String::from_utf8_lossy(&st.stderr);
+    assert!(
+        stderr.contains("co-locates the offline share"),
+        "human-readable status warning missing: {stderr}"
+    );
+}
+
+#[test]
+fn loop_without_escrow_writes_default_pending_path() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-loop-pending");
+    let pending = pending_path(&root);
+    let script = dir.path().join("onboard-pending.json");
+    fs::write(
+        &script,
+        r#"{
+          "practice": false,
+          "lines": ["loop-secret"],
+          "secrets": ["loop-pass-xx", "loop-pass-xx", "loop-payload"]
+        }"#,
+    )
+    .unwrap();
+
+    let out = bin()
+        .env_remove("KEEPER_PASSPHRASE")
+        .env_remove("KEEPER_PASSPHRASE_FILE")
+        .args([
+            "loop",
+            "--root",
+            root.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "loop default pending: stderr={} stdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        pending.is_file(),
+        "loop without --escrow must write the default PENDING path"
+    );
+}
+
+#[test]
+fn resplit_and_rebind_distinct_escrow_skip_vault_pending() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-resplit");
+    let escrow = dir.path().join("external-resplit.json");
+    let pending = pending_path(&root);
+    let pass = "resplit-pass-xx";
+    let new_pass = "resplit-pass-yy";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(!pending.exists());
+
+    let reset = bin()
+        .env("KEEPER_NEW_PASSPHRASE", new_pass)
+        .args([
+            "passwd-reset",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reset.status.success(),
+        "passwd-reset: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert!(escrow.is_file());
+    assert!(
+        !pending.exists(),
+        "passwd-reset with distinct --escrow must not create vault-root PENDING"
+    );
+
+    let rb = bin()
+        .env("KEEPER_PASSPHRASE", new_pass)
+        .args([
+            "rebind",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rb.status.success(),
+        "rebind: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    assert!(escrow.is_file());
+    assert!(
+        !pending.exists(),
+        "rebind with distinct --escrow must not create vault-root PENDING"
+    );
+
+    let rec = bin()
+        .args([
+            "recover",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rec.status.success(),
+        "recover after rebind: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+}
+
+#[test]
+fn status_warns_when_legacy_pending_file_exists() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("vault-legacy-pending");
+    let escrow = dir.path().join("external-legacy.json");
+    let pending = pending_path(&root);
+    let pass = "legacy-pending-pass-xx";
+
+    let init = bin()
+        .env("KEEPER_PASSPHRASE", pass)
+        .args([
+            "init",
+            "--escrow",
+            escrow.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(!pending.exists());
+
+    fs::copy(&escrow, &pending).unwrap();
+    let (st, body) = status_json(&root);
+    assert_eq!(body["escrowDefaultExists"].as_bool(), Some(true));
+    let warnings = body["warnings"].as_array().expect("legacy warnings");
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0]
+        .as_str()
+        .unwrap()
+        .contains("remove the vault-root copy"));
+    let stderr = String::from_utf8_lossy(&st.stderr);
+    assert!(stderr.contains("co-locates the offline share"));
+    assert!(
+        pending.is_file(),
+        "status must not auto-delete a legacy PENDING file"
+    );
+
+    fs::remove_file(&pending).unwrap();
+    let (st2, body2) = status_json(&root);
+    assert_eq!(body2["escrowDefaultExists"].as_bool(), Some(false));
+    assert!(body2.get("warnings").is_none());
+    let stderr2 = String::from_utf8_lossy(&st2.stderr);
+    assert!(!stderr2.contains("co-locates the offline share"));
 }
 
 #[test]

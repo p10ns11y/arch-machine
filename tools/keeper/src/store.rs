@@ -217,6 +217,55 @@ pub fn default_escrow_pending_path(root: &Path) -> PathBuf {
     root.join("escrow-PENDING-copy-to-usb.json")
 }
 
+/// True when two escrow paths name the same file after lexical cleanup.
+/// Canonicalize when both exist so `./vault/escrow.json` matches `vault/escrow.json`.
+pub fn same_escrow_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => lexical_abs(left) == lexical_abs(right),
+    }
+}
+
+fn lexical_abs(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => out.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Warning when the vault-root PENDING staging file is still on disk.
+pub fn escrow_pending_warning(root: &Path) -> Option<String> {
+    let pending = default_escrow_pending_path(root);
+    if pending.is_file() {
+        Some(format!(
+            "{} still sits inside the vault root and co-locates the offline share with the device share under k=2; move it to offline custody and remove the vault-root copy once copied",
+            pending.display()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Fail fast with a clear operator message before prompting for secrets.
 pub fn require_escrow_exists(path: &Path) -> Result<(), StoreError> {
     if path.is_file() {
@@ -233,18 +282,23 @@ pub fn write_escrow(path: &Path, s: &ShareJson) -> Result<(), StoreError> {
     write_json(path, s)
 }
 
-/// Write escrow to the operator path and mirror to the vault-root PENDING staging file.
+/// Write the offline share to the operator escrow path only.
+///
+/// A distinct `--escrow` path does not also write
+/// `<vault-root>/escrow-PENDING-copy-to-usb.json`. Equivalent spellings of the
+/// default staging path write that staging file once. Existing vault-root
+/// PENDING files are left in place.
 pub fn write_escrow_with_pending_mirror(
     root: &Path,
     escrow_path: &Path,
     s: &ShareJson,
 ) -> Result<(), StoreError> {
-    write_escrow(escrow_path, s)?;
     let pending = default_escrow_pending_path(root);
-    if pending != escrow_path {
-        write_escrow(&pending, s)?;
+    if same_escrow_path(escrow_path, &pending) {
+        write_escrow(&pending, s)
+    } else {
+        write_escrow(escrow_path, s)
     }
-    Ok(())
 }
 
 pub fn read_escrow(path: &Path) -> Result<ShareJson, StoreError> {

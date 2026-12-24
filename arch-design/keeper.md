@@ -265,11 +265,13 @@ tools/keeper/
 ## 7. Invariants (bind agents)
 
 1. **Confirmation ≠ root KDF**  
-2. **k floor = DEFAULT_K (3)** even if disk says lower  
+2. **k floor = DEFAULT_K (2)** even if disk says lower   
 3. **Public ISP IP / GeoIP weight = 0**  
 4. **Healthy requires proven no-passphrase drill**  
 5. **No secrets on argv** in happy-path operator docs  
 6. **Classical-only pre-PQ blobs rejected**  
+
+**Secret-store vs signing:** `tools/keeper/src/cli.rs` exposes `Put` / `PutEscrow` / `Get` only. There is no `sign` verb. `Get` returns raw secret bytes to the caller. Real `vowit` daily key issuance needs a future `keeper sign` oracle boundary first, so daily signing does not hand private key material to callers through `Get`.
 
 ---
 

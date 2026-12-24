@@ -237,6 +237,9 @@ pub fn run_onboard(
         "  status healthy={} drillProven={} reason={}",
         st.healthy, st.drill_proven, st.reason
     ))?;
+    for warning in &st.warnings {
+        io.print_line(&format!("  warning: {warning}"))?;
+    }
     if !st.healthy {
         return Err("expected healthy after drill".into());
     }
@@ -342,10 +345,14 @@ pub fn run_loop(
                     "free": st.free,
                     "escrowDefaultPath": st.escrow_default_path,
                     "escrowDefaultExists": st.escrow_default_exists,
+                    "warnings": st.warnings,
                     "note": "healthy only means recover drill worked once — not an open session",
                 }))
                 .map_err(|e| e.to_string())?;
                 io.print_line(&body)?;
+                for warning in &st.warnings {
+                    io.print_line(&format!("warning: {warning}"))?;
+                }
             }
             "list" | "ls" => {
                 let names = list_secret_names(&root).map_err(|e| e.to_string())?;

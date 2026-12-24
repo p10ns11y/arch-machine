@@ -401,6 +401,9 @@ fn run_inner(cli: Cli) -> Result<ExitCode, String> {
         Some(Commands::Status { root }) => {
             let root = resolve_root(root);
             let st = status(&root).map_err(|e| e.to_string())?;
+            for warning in &st.warnings {
+                eprintln!("warning: {warning}");
+            }
             let mut obj = serde_json::to_value(&st).unwrap();
             if let Some(m) = obj.as_object_mut() {
                 m.insert("root".into(), json!(root));
